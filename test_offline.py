@@ -8,7 +8,7 @@ from enum import IntFlag, StrEnum
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 def module(name, **attrs):
@@ -59,7 +59,8 @@ class Content:
 module("probatio", Schema=lambda s: s, Required=lambda s: s, All=lambda *a: a, Length=lambda **a: a)
 module("aiohttp", web=SimpleNamespace(Response=Response))
 module("homeassistant")
-module("homeassistant.components", webhook=object())
+module("homeassistant.components", webhook=object(), panel_custom=SimpleNamespace(async_register_panel=AsyncMock()))
+module("homeassistant.components.http", StaticPathConfig=lambda url, path, **kwargs: (url, path, kwargs))
 module("homeassistant.components.todo", TodoItem=Item, TodoItemStatus=Status, TodoListEntity=object, TodoListEntityFeature=Feature)
 module("homeassistant.config_entries", ConfigEntryState=SimpleNamespace(LOADED=object()))
 module("homeassistant.const", Platform=SimpleNamespace(TODO="todo"))
@@ -87,7 +88,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.events = []
         self.entry = SimpleNamespace(data={}, options={})
-        self.hass = SimpleNamespace(bus=SimpleNamespace(async_fire=lambda *a: self.events.append(a)),
+        self.hass = SimpleNamespace(http=SimpleNamespace(async_register_static_paths=AsyncMock()), bus=SimpleNamespace(async_fire=lambda *a: self.events.append(a)),
             config_entries=SimpleNamespace(async_update_entry=lambda ent, *, data: setattr(ent,"data",data)))
         self.bridge = app.Bridge(self.hass, self.entry)
         self.counter = app.now_ms() - 100
@@ -482,7 +483,14 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.entry.state = None
         with patch.object(app.er, "async_get", return_value=SimpleNamespace(async_get=entities.get), create=True), \
              patch.object(app, "async_register_admin_service") as register:
+            app.panel_custom.async_register_panel.reset_mock()
             self.assertTrue(await app.async_setup(self.hass, {}))
+            config, = self.hass.http.async_register_static_paths.call_args.args[0]
+            self.assertEqual(config[0], app.EDITOR_URL)
+            self.assertTrue(config[1].endswith("editor.js"))
+            self.assertFalse(config[2]["cache_headers"])
+            app.panel_custom.async_register_panel.assert_awaited_once()
+            self.assertTrue(app.panel_custom.async_register_panel.call_args.kwargs["require_admin"])
             self.assertEqual(register.call_args.args[1:3], (app.DOMAIN, "move_reminder"))
             action = register.call_args.args[3]
             call = SimpleNamespace(data={"source": "todo.from", "destination": "todo.to", "item": UID})
@@ -499,6 +507,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.bridge, "move") as move:
                 await action(call)
                 move.assert_awaited_once_with(FIRST, SECOND, UID)
+
+    async def test_editor_reports_move_opt_in_and_updates_when_mac_capability_changes(self):
+        await self.prepare_move()
+        for slot, enabled in ((FIRST, True), (SECOND, True), (THIRD, False)):
+            entity = PilotTodo(self.bridge, slot, "Test")
+            self.assertEqual(entity._attr_extra_state_attributes, {
+                "mac_reminders_bridge": True, "mac_reminders_move": enabled,
+            })
+        with patch.object(app, "async_dispatcher_send") as dispatch:
+            await self.sync(move_v1=False)  # same data, old Mac capabilities
+            dispatch.assert_called_once_with(self.hass, app.SIGNAL)
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        self.assertFalse(entity._attr_extra_state_attributes["mac_reminders_move"])
 
     def test_due_parser_rejects_fractional_and_non_aware_times(self):
         for bad in (datetime(2028, 3, 1), datetime(2028, 3, 1, microsecond=5, tzinfo=timezone.utc)):

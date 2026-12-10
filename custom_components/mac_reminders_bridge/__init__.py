@@ -1,6 +1,7 @@
 """Local, Mac-initiated Reminders bridge with one-time enrollment."""
 import asyncio
 from datetime import timedelta
+from pathlib import Path
 import json
 import secrets
 import time
@@ -10,7 +11,8 @@ from aiohttp import web
 from cryptography.exceptions import InvalidTag
 import probatio
 
-from homeassistant.components import webhook
+from homeassistant.components import panel_custom, webhook
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import callback
@@ -29,6 +31,7 @@ EVENT = "mac_reminders_bridge_test"
 PLATFORMS = [Platform.TODO]
 MAX_ALARMS = 250
 MOVE_SERVICE = "move_reminder"
+EDITOR_URL = f"/api/{DOMAIN}/editor.js"
 
 
 def now_ms():
@@ -202,7 +205,7 @@ class Bridge:
             return response(b"", 408)
         except (InvalidTag, ValueError, TypeError, OverflowError, RecursionError):
             return response(b"", 400)
-        had_edit = self.edit_v1
+        had_edit, had_move = self.edit_v1, self.move_v1
         if data.get("edit_v1") is not True or self.sid != data["sid"]:
             self.edit_v1 = False
         if data.get("move_v1") is not True or self.sid != data["sid"]:
@@ -227,7 +230,7 @@ class Bridge:
                 self.last_alarm_event = ts
                 hass.bus.async_fire(EVENT, {"type": "recovery_snapshot", "source": "mac-reminders-bridge",
                     "snapshot_json": "v1:" + json.dumps({"generated_ms": ts, "alarms": alarms}, separators=(",", ":"))})
-        if changed or had_edit != self.edit_v1:
+        if changed or had_edit != self.edit_v1 or had_move != self.move_v1:
             async_dispatcher_send(hass, SIGNAL)
         if pending := self.pending:
             cmd, future = pending["command"], pending["future"]
@@ -271,7 +274,16 @@ class Bridge:
 
 
 async def async_setup(hass, _config):
-    """Expose an admin-only move action; keep native To-do reorder separate."""
+    """Expose the separate admin editor and its move action."""
+    # Serve only the editor module, never the integration directory or user data.
+    await hass.http.async_register_static_paths([
+        StaticPathConfig(EDITOR_URL, str(Path(__file__).with_name("editor.js")), cache_headers=False),
+    ])
+    await panel_custom.async_register_panel(
+        hass, "icloud-reminders", "mac-reminders-editor", sidebar_title="iCloud Reminders",
+        sidebar_icon="mdi:clipboard-edit-outline", module_url=f"{EDITOR_URL}?v=1", require_admin=True,
+    )
+
     async def move_reminder(call):
         registry = er.async_get(hass)
         source = registry.async_get(call.data["source"])

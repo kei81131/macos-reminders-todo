@@ -32,6 +32,10 @@ class PilotTodo(TodoListEntity):
                          | TodoListEntityFeature.SET_DUE_DATETIME_ON_ITEM)
         self._attr_supported_features = features
         self._attr_available = self.bridge.online and self.bridge.items_at is not None and self.slot in self.bridge.lists
+        self._attr_extra_state_attributes = {
+            "mac_reminders_bridge": True,
+            "mac_reminders_move": self.bridge.move_v1 and self.slot in self.bridge.movable,
+        }
         self._attr_todo_items = [TodoItem(uid=item["uid"], summary=item["title"], due=parse_due(item.get("due")),
             status=TodoItemStatus.COMPLETED if item["done"] else TodoItemStatus.NEEDS_ACTION)
             for item in self.bridge.lists.get(self.slot, {}).values()]
