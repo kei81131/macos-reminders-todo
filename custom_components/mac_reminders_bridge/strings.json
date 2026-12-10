@@ -8,7 +8,7 @@
     "step": {
       "init": { "title": "Mac iCloud Reminders", "menu_options": { "pair": "Pair this Mac for the first time", "lists": "Select iCloud lists and write permissions" } },
       "pair": { "title": "One-time pairing link", "description": "Copy this entire line into Install-Bridge.sh on the Mac (including the part after #). It expires after 10 minutes or first use. Keep this window open until the installer is paired, then close it. Do not open or share the link.\n\n`{uri}`" },
-      "lists": { "title": "Choose iCloud lists", "description": "Only selected lists send items to HA. Leave both permission fields empty for read-only. Changing selection does not delete anything from iCloud.", "data": { "selected": "Sync these lists to HA", "write": "Allow mark-complete for these selected lists", "edit": "Allow editing title, date and time for these selected lists" } }
+      "lists": { "title": "Choose iCloud lists", "description": "Only selected lists send items to HA. Leave all permission fields empty for read-only. Changing selection does not delete anything from iCloud.", "data": { "selected": "Sync these lists to HA", "write": "Allow mark-complete for these selected lists", "edit": "Allow editing title, date and time for these selected lists", "move": "Allow moving reminders into or out of these selected lists" } }
     },
     "error": { "invalid_selection": "Pick at most 10 lists, and only grant write permissions for selected lists." },
     "abort": { "mac_already_paired": "Mac already paired. Open the list selection instead.", "mac_offline": "Mac is offline. Wait for the installer's first successful sync." }

@@ -135,4 +135,5 @@ def validate_lists(value, allowed):
 
 
 def valid_ack(value):
-    return isinstance(value, dict) and _match(REQ_ID, value.get("id")) and type(value.get("saved")) is bool
+    return (isinstance(value, dict) and _match(REQ_ID, value.get("id")) and type(value.get("saved")) is bool
+            and ("moved_uid" not in value or (value["saved"] and valid_id(value["moved_uid"]))))

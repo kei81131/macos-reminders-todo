@@ -66,8 +66,13 @@ private struct Row: Encodable {
     let due: String?
     let alarm: Int64?
 }
-private struct Ack: Encodable { let id: String; let saved: Bool }
-private struct Snapshot: Encodable { let v = 2; let edit_v1 = true; let ts: Int64; let rid: String; let sid: String; let catalog: [String: String]; let policy: String?; let lists: [String: [Row]]?; let ack: Ack? }
+private struct Ack: Encodable {
+    let id: String; let saved: Bool; let moved_uid: String?
+    init(id: String, saved: Bool, moved_uid: String? = nil) {
+        self.id = id; self.saved = saved; self.moved_uid = moved_uid
+    }
+}
+private struct Snapshot: Encodable { let v = 2; let edit_v1 = true; let move_v1 = true; let ts: Int64; let rid: String; let sid: String; let catalog: [String: String]; let policy: String?; let lists: [String: [Row]]?; let ack: Ack? }
 private struct Command: Decodable { let id: String; let slot: String; let uid: String; let rev: String; let expires: Int64 }
 private struct EditChanges: Decodable {
     let title: String?
@@ -90,9 +95,37 @@ private struct EditCommand: Decodable {
         changes = try decoder.container(keyedBy: CodingKeys.self).decode(EditChanges.self, forKey: .changes)
     }
 }
+private struct MoveCommand: Decodable {
+    let request: Command
+    let destination: String
+    enum CodingKeys: String, CodingKey { case destination }
+    init(from decoder: Decoder) throws {
+        request = try Command(from: decoder)
+        destination = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .destination)
+    }
+}
 private struct Reply: Decodable {
     let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
-    let command: Command?; let edit_command: EditCommand?
+    let command: Command?; let edit_command: EditCommand?; let move_command: MoveCommand?
+}
+
+private struct MoveSchedule: Equatable {
+    enum Alarm: Equatable { case absolute(Date), relative(TimeInterval) }
+    let due: DateComponents?
+    let alarm: Alarm?
+
+    init?(_ item: EKReminder) {
+        guard !item.isCompleted, !item.hasRecurrenceRules else { return nil }
+        let alarms = item.alarms ?? []
+        guard alarms.count <= 1 else { return nil }
+        due = item.dueDateComponents
+        if let first = alarms.first {
+            guard first.structuredLocation == nil else { return nil }
+            alarm = first.absoluteDate.map { .absolute($0) } ?? .relative(first.relativeOffset)
+        } else {
+            alarm = nil
+        }
+    }
 }
 
 private struct DueUpdate {
@@ -311,10 +344,13 @@ private final class Pilot {
                 let changed = self.selected != Set(listIDs) || self.policy != newPolicy
                 self.selected = Set(listIDs); self.policy = newPolicy
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
-                if !changed, let edit = reply.edit_command, reply.command == nil,
-                   self.selected.contains(edit.request.slot) {
+                if !changed, let move = reply.move_command, reply.command == nil, reply.edit_command == nil,
+                   self.selected.contains(move.request.slot), self.selected.contains(move.destination) {
+                    self.move(config, move)
+                } else if !changed, let edit = reply.edit_command, reply.command == nil, reply.move_command == nil,
+                          self.selected.contains(edit.request.slot) {
                     self.write(config, edit.request, changes: edit.changes)
-                } else if !changed, let command = reply.command, reply.edit_command == nil,
+                } else if !changed, let command = reply.command, reply.edit_command == nil, reply.move_command == nil,
                           self.selected.contains(command.slot) {
                     self.write(config, command)
                 } else {
@@ -323,6 +359,43 @@ private final class Pilot {
                 }
             }
         }.resume()
+    }
+
+    private func move(_ config: Pairing, _ operation: MoveCommand) {
+        let command = operation.request
+        func report(_ movedUID: String? = nil, _ message: String = "MOVE REJECTED: expired, stale, unsupported reminder, or invalid list.") {
+            ack = Ack(id: command.id, saved: movedUID != nil, moved_uid: movedUID)
+            log(message)
+            again = true; finish(config)
+        }
+        guard command.expires > ms(), command.expires <= ms() + 13_000,
+              command.slot != operation.destination,
+              EKEventStore.authorizationStatus(for: .reminder) == .authorized,
+              let lists = calendars(), let source = lists[command.slot], let target = lists[operation.destination],
+              source.allowsContentModifications, target.allowsContentModifications else { report(); return }
+        fetch([source, target]) { items in
+            guard command.expires > ms(), let items = items, let lists = self.calendars(),
+                  let from = lists[command.slot], let to = lists[operation.destination],
+                  from.calendarIdentifier == source.calendarIdentifier, to.calendarIdentifier == target.calendarIdentifier,
+                  from.allowsContentModifications, to.allowsContentModifications,
+                  items.filter({ $0.calendar.calendarIdentifier == to.calendarIdentifier }).count < 100,
+                  let item = items.first(where: {
+                      $0.calendar.calendarIdentifier == from.calendarIdentifier && hash($0.calendarItemIdentifier) == command.uid
+                  }), self.row(item).rev == command.rev, let schedule = MoveSchedule(item) else { report(); return }
+            let title = item.title
+            // Save the existing reminder with a new calendar. Never create or delete an item here.
+            item.calendar = to
+            do { try self.store.save(item, commit: true) }
+            catch { self.store.reset(); report(nil, "MOVE NOT CONFIRMED: EventKit save failed."); return }
+            guard item.calendar.calendarIdentifier == to.calendarIdentifier,
+                  item.title == title, MoveSchedule(item) == schedule else {
+                self.store.reset()
+                report(nil, "MOVE NOT CONFIRMED: EventKit saved but reminder fields differ."); return
+            }
+            let uid = hash(item.calendarItemIdentifier)
+            self.store.reset()
+            report(uid, "MOVE SAVED: sending refreshed state for both lists.")
+        }
     }
 
     private func write(_ config: Pairing, _ command: Command, changes: EditChanges? = nil) {
@@ -456,7 +529,13 @@ if args.count == 2 && args[1] == "--self-test" {
           let omit = try? JSONDecoder().decode(EditChanges.self, from: Data(#"{"title":"Rename"}"#.utf8)), !omit.hasDue,
           let clearField = try? JSONDecoder().decode(EditChanges.self, from: Data(#"{"due":null}"#.utf8)),
           clearField.hasDue, clearField.due == nil else { exit(1) }
-    print("PASS: offline encryption, webhook, date, and alarm validation"); exit(0)
+    let moveJSON = #"{"rid":"test","paired":true,"move_command":{"id":"test","slot":"from","destination":"to","uid":"item","rev":"revision","expires":100}}"#
+    let moveReply = try? JSONDecoder().decode(Reply.self, from: Data(moveJSON.utf8))
+    let encodedAck = (try? JSONEncoder().encode(Ack(id: "test", saved: true, moved_uid: demo)))
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    guard moveReply?.move_command?.request.slot == "from", moveReply?.move_command?.destination == "to",
+          moveReply?.command == nil, moveReply?.edit_command == nil, encodedAck?["moved_uid"] as? String == demo else { exit(1) }
+    print("PASS: offline encryption, webhook, date, alarm and move protocol validation"); exit(0)
 }
 private let pilot = Pilot()
 private let nsapp = NSApplication.shared

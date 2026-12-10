@@ -8,6 +8,7 @@ from enum import IntFlag, StrEnum
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 def module(name, **attrs):
@@ -55,14 +56,18 @@ class Content:
             yield self.body[i:i + size]
 
 
+module("probatio", Schema=lambda s: s, Required=lambda s: s, All=lambda *a: a, Length=lambda **a: a)
 module("aiohttp", web=SimpleNamespace(Response=Response))
 module("homeassistant")
 module("homeassistant.components", webhook=object())
 module("homeassistant.components.todo", TodoItem=Item, TodoItemStatus=Status, TodoListEntity=object, TodoListEntityFeature=Feature)
+module("homeassistant.config_entries", ConfigEntryState=SimpleNamespace(LOADED=object()))
 module("homeassistant.const", Platform=SimpleNamespace(TODO="todo"))
 module("homeassistant.core", callback=lambda f: f)
 module("homeassistant.exceptions", HomeAssistantError=HAError, ServiceValidationError=HAError)
-module("homeassistant.helpers", entity_registry=object())
+module("homeassistant.helpers", entity_registry=SimpleNamespace(),
+       config_validation=SimpleNamespace(strict_entity_id=str))
+module("homeassistant.helpers.service", async_register_admin_service=lambda *a: None)
 module("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a: None, async_dispatcher_connect=lambda *a: None)
 module("homeassistant.helpers.event", async_track_time_interval=lambda *a: None)
 
@@ -351,6 +356,149 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(reply["command"])
             with self.assertRaises(HAError):
                 await task
+
+    async def prepare_move(self):
+        self.setup_ready()
+        self.entry.options["move"] = [FIRST, SECOND]
+        self.item["due"] = "2028-02-29T20:30:00+08:00"
+        self.assertEqual((await self.sync(move_v1=True))[0], 200)
+
+    async def send_move(self, identifier=UID):
+        task = asyncio.create_task(self.bridge.move(FIRST, SECOND, identifier))
+        await asyncio.sleep(0)
+        status, reply = await self.sync(move_v1=True)
+        self.assertEqual(status, 200)
+        self.assertIsNone(reply["command"])
+        self.assertIsNone(reply["edit_command"])
+        command = reply["move_command"]
+        self.assertEqual((command["slot"], command["destination"], command["uid"], command["rev"]),
+                         (FIRST, SECOND, UID, self.item["rev"]))
+        self.assertNotIn("changes", command)
+        return task, command
+
+    async def test_move_accepts_preserved_or_changed_uid_and_same_instant(self):
+        for identifier, moved_uid in [(UID, UID), ("買牛奶", "e" * 64)]:
+            with self.subTest(moved_uid=moved_uid):
+                await self.prepare_move()
+                task, cmd = await self.send_move(identifier)
+                _, again = await self.sync(move_v1=True)
+                self.assertIsNone(again["move_command"])
+                self.assertFalse(task.done())
+                ack = {"id": cmd["id"], "saved": True, "moved_uid": moved_uid}
+                _, partial = await self.sync(move_v1=True, lists=None, ack=ack)
+                self.assertIsNone(partial["move_command"])
+                self.assertFalse(task.done())
+                row = {**self.item, "uid": moved_uid, "rev": "0" * 64, "due": "2028-02-29T12:30:00Z"}
+                status, _ = await self.sync(move_v1=True, lists={FIRST: [], SECOND: [row]}, ack=ack)
+                self.assertEqual(status, 200)
+                await task
+                self.assertEqual(self.bridge.lists, {FIRST: {}, SECOND: {moved_uid: row}})
+
+    async def test_move_requires_both_lists_and_matching_saved_fresh_snapshot(self):
+        for case in ("source-still-present", "no-target", "mismatched-alarm", "no-uid", "rejected", "existing-target"):
+            with self.subTest(case=case):
+                await self.prepare_move()
+                new_uid = "e" * 64
+                row = {**self.item, "uid": new_uid}
+                if case == "existing-target":
+                    await self.sync(move_v1=True, lists={FIRST: [self.item], SECOND: [row]})
+                task = asyncio.create_task(self.bridge.move(FIRST, SECOND, UID))
+                await asyncio.sleep(0)
+                _, delivery = await self.sync(move_v1=True, lists={FIRST: [self.item], SECOND: [row] if case == "existing-target" else []})
+                cmd = delivery["move_command"]
+                self.assertIsNotNone(cmd)
+                ack = {"id": cmd["id"], "saved": case != "rejected"}
+                if case not in ("no-uid", "rejected"):
+                    ack["moved_uid"] = new_uid
+                if case == "mismatched-alarm":
+                    row = {**row, "alarm": None}
+                lists = {FIRST: [self.item] if case == "source-still-present" else [],
+                         SECOND: [] if case == "no-target" else [row]}
+                await self.sync(move_v1=True, lists=lists, ack=ack)
+                with self.assertRaisesRegex(HAError, "did not confirm"):
+                    await task
+                self.assertIsNone(self.bridge.pending)
+
+    async def test_move_rejects_invalid_inputs_before_queuing(self):
+        await self.prepare_move()
+        with self.assertRaisesRegex(HAError, "different"):
+            await self.bridge.move(FIRST, FIRST, UID)
+        with self.assertRaisesRegex(HAError, "permission"):
+            await self.bridge.move(FIRST, THIRD, UID)
+        self.entry.options["move"] = [FIRST]
+        with self.assertRaisesRegex(HAError, "permission"):
+            await self.bridge.move(FIRST, SECOND, UID)
+        self.entry.options["move"] = [FIRST, SECOND]
+        await self.sync()  # old Mac still supports the older commands, not move
+        with self.assertRaisesRegex(HAError, "updated Mac"):
+            await self.bridge.move(FIRST, SECOND, UID)
+        duplicate = {**self.item, "uid": "e" * 64}
+        await self.sync(move_v1=True, lists={FIRST: [self.item, duplicate], SECOND: []})
+        with self.assertRaisesRegex(HAError, "No unique reminder"):
+            await self.bridge.move(FIRST, SECOND, self.item["title"])
+        full = [{**self.item, "uid": f"{i:064x}"} for i in range(100)]
+        await self.sync(move_v1=True, lists={FIRST: [self.item], SECOND: full})
+        with self.assertRaisesRegex(HAError, "100-item limit"):
+            await self.bridge.move(FIRST, SECOND, UID)
+        for flag in ("recurring", "done"):
+            self.item[flag] = True
+            await self.sync(move_v1=True)
+            with self.assertRaisesRegex(HAError, "Cannot move"):
+                await self.bridge.move(FIRST, SECOND, UID)
+            self.item[flag] = False
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_move_not_delivered_after_policy_change_or_uid_revision_change(self):
+        for case in ("permission", "revision", "expiry", "old-mac", "policy"):
+            with self.subTest(case=case):
+                await self.prepare_move()
+                task = asyncio.create_task(self.bridge.move(FIRST, SECOND, UID))
+                await asyncio.sleep(0)
+                options = {"move_v1": True}
+                if case == "permission":
+                    self.entry.options["move"] = [FIRST]
+                elif case == "revision":
+                    self.item["rev"] = "e" * 64
+                elif case == "old-mac":
+                    options["move_v1"] = False
+                elif case == "policy":
+                    self.entry.options["policy"] = options["policy"] = "new-policy"
+                else:
+                    self.bridge.pending["command"]["expires"] = app.now_ms() - 1
+                _, reply = await self.sync(**options)
+                self.assertIsNone(reply["move_command"])
+                self.assertIsNone(reply["command"])
+                self.assertIsNone(reply["edit_command"])
+                with self.assertRaises(HAError):
+                    await task
+
+    async def test_move_action_only_resolves_enabled_lists_from_same_integration(self):
+        await self.prepare_move()
+        entities = {name: SimpleNamespace(platform=app.DOMAIN, domain="todo", config_entry_id="bridge",
+                                          disabled_by=None, unique_id=slot)
+                    for name, slot in (("todo.from", FIRST), ("todo.to", SECOND))}
+        self.entry.runtime_data = self.bridge
+        self.hass.config_entries.async_get_entry = {"bridge": self.entry}.get
+        self.entry.state = None
+        with patch.object(app.er, "async_get", return_value=SimpleNamespace(async_get=entities.get), create=True), \
+             patch.object(app, "async_register_admin_service") as register:
+            self.assertTrue(await app.async_setup(self.hass, {}))
+            self.assertEqual(register.call_args.args[1:3], (app.DOMAIN, "move_reminder"))
+            action = register.call_args.args[3]
+            call = SimpleNamespace(data={"source": "todo.from", "destination": "todo.to", "item": UID})
+            dest = entities["todo.to"]
+            for field, invalid in (("platform", "local_todo"), ("config_entry_id", "another"), ("disabled_by", "user")):
+                original = getattr(dest, field)
+                setattr(dest, field, invalid)
+                with self.assertRaisesRegex(HAError, "same Mac Reminders Bridge"):
+                    await action(call)
+                setattr(dest, field, original)
+            with self.assertRaisesRegex(HAError, "is not loaded"):
+                await action(call)
+            self.entry.state = app.ConfigEntryState.LOADED
+            with patch.object(self.bridge, "move") as move:
+                await action(call)
+                move.assert_awaited_once_with(FIRST, SECOND, UID)
 
     def test_due_parser_rejects_fractional_and_non_aware_times(self):
         for bad in (datetime(2028, 3, 1), datetime(2028, 3, 1, microsecond=5, tzinfo=timezone.utc)):

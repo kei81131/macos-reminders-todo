@@ -8,16 +8,19 @@ import uuid
 
 from aiohttp import web
 from cryptography.exceptions import InvalidTag
+import probatio
 
 from homeassistant.components import webhook
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import callback
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
-from .protocol import (COMMAND_MS, FRESH_MS, MAX_BOX, PAIR, REQUEST, RESPONSE, REQ_ID,
+from .protocol import (COMMAND_MS, FRESH_MS, MAX_BOX, MAX_ITEMS, PAIR, REQUEST, RESPONSE, REQ_ID,
                        derive_key, edit_matches, seal, unseal, valid_ack, validate_catalog, validate_header, validate_lists)
 
 DOMAIN = "mac_reminders_bridge"
@@ -25,6 +28,7 @@ SIGNAL = f"{DOMAIN}_snapshot"
 EVENT = "mac_reminders_bridge_test"
 PLATFORMS = [Platform.TODO]
 MAX_ALARMS = 250
+MOVE_SERVICE = "move_reminder"
 
 
 def now_ms():
@@ -47,6 +51,7 @@ class Bridge:
         self.sid = None
         self.online = False
         self.edit_v1 = False
+        self.move_v1 = False
         self.catalog = {}
         self.lists = {}
         self.pending = None
@@ -74,6 +79,10 @@ class Bridge:
         return self.entry.options.get("edit", [])
 
     @property
+    def movable(self):
+        return self.entry.options.get("move", [])
+
+    @property
     def policy(self):
         return self.entry.options.get("policy", "unselected")
 
@@ -94,16 +103,39 @@ class Bridge:
     async def edit(self, slot, uid, changes):
         await self._write(slot, uid, changes)
 
-    async def _write(self, slot, uid, changes=None):
-        editing = changes is not None
-        operation = "edit" if editing else "complete"
-        allowed = slot in self.editable and self.edit_v1 if editing else slot in self.writable
+    async def move(self, source, destination, identifier):
+        if source == destination:
+            raise ServiceValidationError("Choose two different reminder lists.")
+        if not self.move_v1:
+            raise ServiceValidationError("Move requires the updated Mac bridge and a fresh full sync.")
+        if not self._write_allowed("move", source, destination):
+            raise ServiceValidationError("Enable move permission for both synced lists in the integration settings.")
+        matches = [row["uid"] for row in self.lists.get(source, {}).values()
+                   if identifier in (row["uid"], row["title"])]
+        if len(matches) != 1:
+            raise ServiceValidationError("No unique reminder matches. Use the exact title or the UID from todo.get_items.")
+        if len(self.lists.get(destination, {})) >= MAX_ITEMS:
+            raise ServiceValidationError("The destination list is already at the bridge's 100-item limit.")
+        await self._write(source, matches[0], destination=destination)
+
+    def _write_allowed(self, operation, slot, destination):
+        if operation == "move":
+            return (self.move_v1 and slot != destination and slot in self.movable and destination in self.movable
+                    and slot in self.selection and destination in self.selection
+                    and slot in self.lists and destination in self.lists)
+        if operation == "edit":
+            return slot in self.editable and self.edit_v1
+        return slot in self.writable
+
+    async def _write(self, slot, uid, changes=None, *, destination=None):
+        operation = "move" if destination is not None else "edit" if changes is not None else "complete"
+        allowed = self._write_allowed(operation, slot, destination)
         self.refresh_availability()
         if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
             or not allowed):
             raise HomeAssistantError(f"Mac or list is not ready to {operation} this reminder. Nothing queued.")
         item = self.lists.get(slot, {}).get(uid)
-        if item is None or item["recurring"] or (editing and item["done"]):
+        if item is None or item["recurring"] or (operation != "complete" and item["done"]):
             raise HomeAssistantError(f"Cannot {operation} this reminder from HA. Use Apple Reminders.")
         if item["done"]:
             return
@@ -111,10 +143,12 @@ class Bridge:
             raise HomeAssistantError("Another reminder change is in progress. Please wait.")
         future = asyncio.get_running_loop().create_future()
         cmd = {"id": uuid.uuid4().hex, "slot": slot, "uid": uid, "rev": item["rev"], "expires": now_ms() + COMMAND_MS}
-        if editing:
+        if operation == "edit":
             cmd["changes"] = changes
-        pending = self.pending = {"command": cmd, "future": future, "sent": False, "sid": self.sid,
-                                  "policy": self.policy, "before": item}
+        elif operation == "move":
+            cmd["destination"] = destination
+        pending = self.pending = {"command": cmd, "operation": operation, "future": future, "sent": False,
+                                  "sid": self.sid, "policy": self.policy, "before": item}
         try:
             if not await asyncio.wait_for(future, timeout=COMMAND_MS / 1_000 + 3):
                 raise HomeAssistantError(f"Mac did not confirm the {operation} (item changed, unsupported alarm, or save failed). Check Apple Reminders before retrying.")
@@ -171,12 +205,15 @@ class Bridge:
         had_edit = self.edit_v1
         if data.get("edit_v1") is not True or self.sid != data["sid"]:
             self.edit_v1 = False
+        if data.get("move_v1") is not True or self.sid != data["sid"]:
+            self.move_v1 = False
         if items is not None:
             self.edit_v1 = data.get("edit_v1") is True
+            self.move_v1 = data.get("move_v1") is True
         self.last, self.sid, self.catalog = ts, data["sid"], catalog
         self.received = time.monotonic() - max(0, now - ts) / 1000
         self.online = True
-        command = edit_command = None
+        command = edit_command = move_command = None
         changed = False
         if items is not None:
             latest = {slot: {row["uid"]: row for row in rows} for slot, rows in items.items()}
@@ -196,28 +233,68 @@ class Bridge:
             cmd, future = pending["command"], pending["future"]
             slot, ack = cmd["slot"], data.get("ack")
             current = self.lists.get(slot, {}).get(cmd["uid"])
-            editing = "changes" in cmd
-            allowed = slot in self.editable and self.edit_v1 if editing else slot in self.writable
+            operation = pending["operation"]
+            destination = cmd.get("destination")
+            allowed = self._write_allowed(operation, slot, destination)
             if not future.done():
                 if pending["sid"] != self.sid or pending["policy"] != self.policy or not allowed:
                     future.set_result(False)
                 elif items is not None and pending["sent"] and ack and ack["id"] == cmd["id"]:
-                    confirmed = (edit_matches(current, cmd["changes"], pending["before"])
-                                 if editing else current and current["done"])
+                    if operation == "move":
+                        moved_uid = ack.get("moved_uid")
+                        target_item = self.lists[destination].get(moved_uid)
+                        confirmed = (current is None and moved_uid not in pending["target_uids"]
+                                     and edit_matches(target_item, {}, pending["before"]))
+                    elif operation == "edit":
+                        confirmed = edit_matches(current, cmd["changes"], pending["before"])
+                    else:
+                        confirmed = current and current["done"]
                     future.set_result(bool(ack["saved"] and confirmed))
                 elif items is not None and not pending["sent"]:
                     if (now >= cmd["expires"] or not current or current["recurring"]
-                        or current["rev"] != cmd["rev"] or (editing and current["done"])):
+                        or current["rev"] != cmd["rev"] or (operation != "complete" and current["done"])
+                        or (operation == "move" and len(self.lists[destination]) >= MAX_ITEMS)):
                         future.set_result(False)
                     else:
                         pending["sent"] = True
-                        if editing:
-                            # The old Mac decoder ignores this separate field; never give it an edit as a completion.
+                        if operation == "move":
+                            pending["target_uids"] = set(self.lists[destination])
+                            move_command = cmd
+                        elif operation == "edit":
+                            # Old decoders ignore the new fields; never send them as completions.
                             edit_command = cmd
                         else:
                             command = cmd
         return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True,
-            "selection": sorted(selected), "policy": self.policy, "command": command, "edit_command": edit_command}))
+            "selection": sorted(selected), "policy": self.policy, "command": command,
+            "edit_command": edit_command, "move_command": move_command}))
+
+
+async def async_setup(hass, _config):
+    """Expose an admin-only move action; keep native To-do reorder separate."""
+    async def move_reminder(call):
+        registry = er.async_get(hass)
+        source = registry.async_get(call.data["source"])
+        target = registry.async_get(call.data["destination"])
+        if (not source or not target or source.platform != DOMAIN or target.platform != DOMAIN
+            or source.domain != "todo" or target.domain != "todo"
+            or source.disabled_by or target.disabled_by or not source.config_entry_id
+            or source.config_entry_id != target.config_entry_id):
+            raise ServiceValidationError("Select two enabled To-do lists from the same Mac Reminders Bridge.")
+        entry = hass.config_entries.async_get_entry(source.config_entry_id)
+        if entry is None or entry.state is not ConfigEntryState.LOADED:
+            raise ServiceValidationError("Mac Reminders Bridge is not loaded.")
+        bridge = getattr(entry, "runtime_data", None)
+        if not isinstance(bridge, Bridge):
+            raise ServiceValidationError("Mac Reminders Bridge is not loaded.")
+        await bridge.move(source.unique_id, target.unique_id, call.data["item"])
+
+    async_register_admin_service(hass, DOMAIN, MOVE_SERVICE, move_reminder, probatio.Schema({
+        probatio.Required("source"): cv.strict_entity_id,
+        probatio.Required("destination"): cv.strict_entity_id,
+        probatio.Required("item"): probatio.All(str, probatio.Length(min=1, max=180)),
+    }))
+    return True
 
 
 async def async_setup_entry(hass, entry):

@@ -1,0 +1,26 @@
+move_reminder:
+  name: Move reminder to another iCloud list
+  description: Move one incomplete, non-recurring reminder between two lists allowed to move. Requires the updated Mac bridge.
+  fields:
+    source:
+      name: Source list
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: todo
+              integration: mac_reminders_bridge
+    destination:
+      name: Destination list
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: todo
+              integration: mac_reminders_bridge
+    item:
+      name: Reminder title or UID
+      description: Exact title if unique in the source list, or the UID from todo.get_items.
+      required: true
+      selector:
+        text:

@@ -88,14 +88,16 @@ class BridgeOptions(config_entries.OptionsFlowWithReload):
         if user_input is not None:
             selected, write = set(user_input["selected"]), set(user_input["write"])
             edit = set(user_input.get("edit", []))
-            if not (write | edit) <= selected or not selected <= names.keys() or len(selected) > MAX_LISTS:
+            move = set(user_input.get("move", []))
+            if not (write | edit | move) <= selected or not selected <= names.keys() or len(selected) > MAX_LISTS:
                 errors["base"] = "invalid_selection"
             else:
                 return self.async_create_entry(title="", data={"names": {k: names[k] for k in sorted(selected)},
-                    "write": sorted(write), "edit": sorted(edit), "policy": uuid.uuid4().hex})
+                    "write": sorted(write), "edit": sorted(edit), "move": sorted(move), "policy": uuid.uuid4().hex})
         multi = selector.SelectSelector(selector.SelectSelectorConfig(options=options, multiple=True, mode=selector.SelectSelectorMode.DROPDOWN))
         return self.async_show_form(step_id="lists", data_schema=vol.Schema({
             vol.Required("selected", default=list(entry.options.get("names", {}))): multi,
             vol.Required("write", default=list(entry.options.get("write", []))): multi,
             vol.Required("edit", default=list(entry.options.get("edit", []))): multi,
+            vol.Required("move", default=list(entry.options.get("move", []))): multi,
         }), errors=errors)
