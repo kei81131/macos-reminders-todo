@@ -4,7 +4,21 @@
 
 ## 安裝及配對
 
-1. **HA**：備份，將 `custom_components/mac_reminders_bridge/` 整個資料夾複製入 `/config/custom_components/`，唔好覆蓋其他整合。揀合適時段重啟 HA Core 一次。喺 **設定 → 裝置與服務 → 新增整合 → Mac iCloud Reminders Bridge**，輸入 Mac 可達嘅 **HA** 內網網址（例如 `http://192.168.1.10:8123`，唔係 Mac IP；亦支援 Mac 信任嘅 HTTPS）。唔使開入站 Mac port。
+### HA：用 Marketplace 安裝（Home Assistant 2026.11.3）
+
+1. 先備份 Home Assistant。去 **設定 → Marketplace → Add from link**；如畫面要求連接 GitHub，按提示授權。
+2. 貼入 `https://github.com/kei81131/macos-reminders-todo`，按 **Add**。如要手動選類型，揀 **Integration**。開啟 **Mac iCloud Reminders Bridge** 頁面，再按 **Install**。
+3. Marketplace 只讀公開 GitHub 儲存庫；如果儲存庫未公開或 Marketplace 加唔到，請用下面嘅手動安裝方法。透過連結安裝唔需要先喺 Marketplace 預設目錄上架。
+
+### HA：手動安裝（後備方法）
+
+先備份 Home Assistant，再將 `custom_components/mac_reminders_bridge/` 整個資料夾複製入 `/config/custom_components/`，唔好覆蓋其他整合。未安裝嘅話，兩種方法揀一種就得。
+
+### 安裝後設定 HA 同配對 Mac
+
+Marketplace 只安裝 HA 整合，唔會安裝 Mac 端程式。Mac 仍然要做一次安裝、授權及配對。
+
+1. **HA**：安裝後按 Marketplace 嘅提示重啟 HA Core；如用手動安裝，就揀合適時段重啟一次。喺 **設定 → 裝置與服務 → 新增整合 → Mac iCloud Reminders Bridge**，輸入 Mac 可達嘅 **HA** 內網網址（例如 `http://192.168.1.10:8123`，唔係 Mac IP；亦支援 Mac 信任嘅 HTTPS）。唔使開入站 Mac port。
 2. **Mac**：將 `Install-Bridge.sh` 和 `Bridge.swift` 放喺同一資料夾（要有 Swift Command Line Tools，沿用舊測試使用嘅編譯工具）。喺已登入桌面嘅 Terminal `cd` 入資料夾，執行 `/bin/bash Install-Bridge.sh --self-test` 可先做離線編譯同檢查。然後執行 `/bin/bash Install-Bridge.sh`，按允許存取「提醒事項」。如果 Mac 冇顯示任何可識別嘅 iCloud 清單，安裝會停喺配對之前。
 3. **HA 整合 → 設定 → Pair this Mac for the first time**，複製畫面顯示嘅整行（包括 `#` 後面），貼入 Mac 安裝提示，按 Enter。唔好將連結打開或貼入聊天、截圖、GitHub；輸入隱藏。連結 10 分鐘內或首次成功交換後失效，HA 重啟亦會令未使用嘅連結失效。Mac 留下一個獨立登入代理；同一用戶登入後會自啟。**Mac 停喺登入畫面唔會跑。** 唔需要修改 FileVault 或自動登入。
 4. **返 HA → 設定 → Select iCloud lists and completion permissions**。第一欄揀要同步嘅清單；第二欄留空就係全部唯讀，或者特別揀已同步清單容許 HA 勾完成。存檔時只重載呢個整合，唔使再重啟整部 HA。返「待辦事項」確認 `iCloud - …` 清單同內容。之後加／取消清單喺同一個畫面，唔使返 Mac 配對。
