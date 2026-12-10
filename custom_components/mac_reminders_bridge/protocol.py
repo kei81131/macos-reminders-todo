@@ -1,0 +1,104 @@
+"""Shared wire rules for the local encrypted pilot. No HA imports."""
+import base64
+from datetime import date, datetime
+import hmac
+import json
+import os
+import re
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+MAX_BOX = 350_000
+MAX_ITEMS = 100  # Per list, including completed items.
+FRESH_MS = 18_000
+COMMAND_MS = 10_000
+MAX_LISTS = 10
+HEX_ID = re.compile(r"[a-f0-9]{64}\Z")
+REQ_ID = re.compile(r"[a-f0-9]{32}\Z")
+
+
+def seal(key, direction, payload):
+    nonce = os.urandom(12)
+    content = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    return base64.b64encode(nonce + AESGCM(key).encrypt(nonce, content, direction))
+
+
+def unseal(key, direction, box):
+    if not 0 < len(box) <= MAX_BOX:
+        raise ValueError("box size")
+    raw = base64.b64decode(box, validate=True)
+    if len(raw) < 29:
+        raise ValueError("box incomplete")
+    return json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], direction))
+
+
+def _match(expr, value):
+    return isinstance(value, str) and expr.fullmatch(value) is not None
+
+
+def parse_due(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError("due")
+    if len(value) == 10:
+        return date.fromisoformat(value)
+    due = datetime.fromisoformat(value)
+    if due.tzinfo is None:
+        raise ValueError("due offset")
+    return due
+
+PAIR = b"mac-reminders-bridge/v2/enroll"
+REQUEST = b"mac-reminders-bridge/v2/request"
+RESPONSE = b"mac-reminders-bridge/v2/response"
+
+
+def derive_key(token, client):
+    return hmac.digest(token, b"mac-reminders-bridge/v2/key:" + client.encode("ascii"), "sha256")
+
+
+def valid_id(value):
+    return _match(HEX_ID, value)
+
+
+def validate_header(payload, now):
+    if not isinstance(payload, dict) or payload.get("v") != 2:
+        raise ValueError("version")
+    ts = payload.get("ts")
+    if type(ts) is not int or not now - 10_000 <= ts <= now + 3_000:
+        raise ValueError("clock")
+    if not all(_match(REQ_ID, payload.get(k)) for k in ("rid", "sid")):
+        raise ValueError("request identifiers")
+
+
+def validate_catalog(value):
+    if not isinstance(value, dict) or len(value) > 150 or any(
+        not valid_id(k) or not isinstance(v, str) or not 1 <= len(v) <= 180 for k, v in value.items()
+    ):
+        raise ValueError("catalog")
+    return value
+
+
+def validate_lists(value, allowed):
+    if not isinstance(value, dict) or not value.keys() <= allowed.keys():
+        raise ValueError("not selected")
+    for items in value.values():
+        if not isinstance(items, list) or len(items) > MAX_ITEMS:
+            raise ValueError("list size")
+        ids = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("item")
+            uid, rev, title = (item.get(k) for k in ("uid", "rev", "title"))
+            done, recur, alarm = (item.get(k) for k in ("done", "recurring", "alarm"))
+            if (not valid_id(uid) or uid in ids or not valid_id(rev)
+                or not isinstance(title, str) or len(title) > 180 or type(done) is not bool
+                or type(recur) is not bool or (alarm is not None and (type(alarm) is not int or not 0 <= alarm < 253402300799000))):
+                raise ValueError("item fields")
+            parse_due(item.get("due"))
+            ids.add(uid)
+    return value
+
+
+def valid_ack(value):
+    return isinstance(value, dict) and _match(REQ_ID, value.get("id")) and type(value.get("saved")) is bool

@@ -1,0 +1,227 @@
+"""Offline bridge tests using stub Home Assistant/aiohttp; real AES-GCM, no network."""
+import asyncio
+from copy import deepcopy
+from dataclasses import dataclass
+from enum import IntFlag, StrEnum
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+
+
+def module(name, **attrs):
+    mod = sys.modules[name] = ModuleType(name)
+    vars(mod).update(attrs)
+    return mod
+
+
+class HAError(Exception):
+    pass
+
+
+class Status(StrEnum):
+    COMPLETED = "completed"
+    NEEDS_ACTION = "needs_action"
+
+
+class Feature(IntFlag):
+    UPDATE_TODO_ITEM = 2
+
+
+@dataclass
+class Item:
+    uid: str = None
+    summary: str = None
+    due: object = None
+    status: object = None
+    description: str = None
+    completed: object = None
+
+
+class Response:
+    def __init__(self, status=200, body=b"", **_):
+        self.status, self.body = status, body
+
+
+class Content:
+    def __init__(self, body):
+        self.body = body
+
+    async def iter_chunked(self, size):
+        for i in range(0, len(self.body), size):
+            yield self.body[i:i + size]
+
+
+module("aiohttp", web=SimpleNamespace(Response=Response))
+module("homeassistant")
+module("homeassistant.components", webhook=object())
+module("homeassistant.components.todo", TodoItem=Item, TodoItemStatus=Status, TodoListEntity=object, TodoListEntityFeature=Feature)
+module("homeassistant.const", Platform=SimpleNamespace(TODO="todo"))
+module("homeassistant.core", callback=lambda f: f)
+module("homeassistant.exceptions", HomeAssistantError=HAError, ServiceValidationError=HAError)
+module("homeassistant.helpers", entity_registry=object())
+module("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a: None, async_dispatcher_connect=lambda *a: None)
+module("homeassistant.helpers.event", async_track_time_interval=lambda *a: None)
+
+from custom_components import mac_reminders_bridge as app
+from custom_components.mac_reminders_bridge.protocol import derive_key, seal, unseal, parse_due
+from custom_components.mac_reminders_bridge.todo import PilotTodo
+
+TOKEN = "7" * 64
+CLIENT = "a" * 32
+SID = "b" * 32
+FIRST, SECOND, THIRD = (v * 64 for v in "abc")
+UID = "d" * 64
+KEY = derive_key(bytes.fromhex(TOKEN), CLIENT)
+
+
+class Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.events = []
+        self.entry = SimpleNamespace(data={}, options={})
+        self.hass = SimpleNamespace(bus=SimpleNamespace(async_fire=lambda *a: self.events.append(a)),
+            config_entries=SimpleNamespace(async_update_entry=lambda ent, *, data: setattr(ent,"data",data)))
+        self.bridge = app.Bridge(self.hass, self.entry)
+        self.counter = app.now_ms() - 100
+        self.item = {"uid": UID, "rev": "f" * 64, "title": "買牛奶", "done": False,
+                     "recurring": False, "due": None, "alarm": app.now_ms() + 10_000}
+        self.catalog = {FIRST: "測試一", SECOND: "測試二", THIRD: "不傳內容"}
+
+    def message(self, **attrs):
+        self.counter += 1
+        return {"v": 2, "ts": self.counter, "rid": f"{self.counter:032x}", "sid": SID, **attrs}
+
+    async def post(self, values, key=KEY, direction=app.REQUEST, raw=None):
+        if raw is None:
+            raw = seal(key, direction, values)
+        response = await self.bridge.handle(self.hass, "stub", SimpleNamespace(content=Content(raw)))
+        return response.status, unseal(KEY, app.RESPONSE, response.body) if response.status == 200 else None
+
+    async def catalog_only(self, **attrs):
+        return await self.post(self.message(catalog=self.catalog, **attrs))
+
+    async def sync(self, **attrs):
+        data = {"catalog": self.catalog, "policy": "test-policy", "lists": {FIRST: [self.item], SECOND: []}, **attrs}
+        return await self.post(self.message(**data))
+
+    def setup_ready(self):
+        self.entry.data["key"] = KEY.hex()
+        self.entry.options = {"names": {FIRST: "測試一", SECOND: "測試二"}, "write": [FIRST], "policy": "test-policy"}
+        self.bridge = app.Bridge(self.hass, self.entry)
+
+    async def wait_request(self):
+        self.assertEqual((await self.sync())[0], 200)
+        task = asyncio.create_task(self.bridge.complete(FIRST, UID))
+        await asyncio.sleep(0)
+        return task
+
+    async def test_one_time_pairing_and_derived_key_after_restart(self):
+        message = self.message(client=CLIENT)
+        self.assertEqual((await self.post(message, bytes.fromhex(TOKEN), app.PAIR))[0], 403)
+        self.bridge.issue_pairing(TOKEN)
+        code, reply = await self.post(message, bytes.fromhex(TOKEN), app.PAIR)
+        self.assertEqual((code, reply["rid"], reply["paired"]), (200, message["rid"], True))
+        self.assertIsNone(self.bridge.pairing)
+        self.assertNotEqual(self.entry.data["key"], TOKEN)
+        self.assertEqual((await self.post(message, bytes.fromhex(TOKEN), app.PAIR))[0], 400)
+        self.bridge = app.Bridge(self.hass, self.entry)
+        self.assertEqual((await self.catalog_only())[1]["selection"], [])
+        self.assertEqual(self.bridge.lists, {})
+        self.assertFalse(self.events)
+
+    async def test_expired_pair_and_no_persistence(self):
+        self.bridge.pairing = (TOKEN, app.time.monotonic() - 1)
+        self.assertEqual((await self.post(self.message(client=CLIENT), bytes.fromhex(TOKEN), app.PAIR))[0], 403)
+        self.assertNotIn("key", self.entry.data)
+
+    async def test_selected_only_and_old_policy_ignored(self):
+        self.setup_ready()
+        self.assertEqual(set((await self.catalog_only())[1]["selection"]), {FIRST, SECOND})
+        self.assertEqual((await self.sync(lists={FIRST: [], SECOND: [], THIRD: [self.item]}))[0], 400)
+        self.assertEqual((await self.sync(lists={FIRST: []}))[0], 400)
+        self.assertEqual((await self.sync(policy="stale"))[1]["policy"], "test-policy")
+        self.assertEqual(self.bridge.lists, {})
+        self.assertFalse(self.events)
+        await self.sync()
+        self.assertIn(UID, self.bridge.lists[FIRST])
+        with self.assertRaises(HAError):
+            await self.bridge.complete(SECOND, UID)
+        self.assertEqual(PilotTodo(self.bridge, SECOND, "測試二")._attr_supported_features, 0)
+
+    async def test_completion_is_confirmed_and_debug_has_no_title(self):
+        self.setup_ready()
+        task = await self.wait_request()
+        command = (await self.sync())[1]["command"]
+        self.assertEqual((command["slot"], command["uid"]), (FIRST, UID))
+        self.assertFalse(task.done())
+        self.assertFalse(self.bridge.lists[FIRST][UID]["done"])
+        self.assertIsNone((await self.sync())[1]["command"])
+        self.item["done"] = True
+        await self.sync(ack={"id": command["id"], "saved": True})
+        await task
+        self.assertIn('"alarms":[]', self.events[-1][1]["snapshot_json"])
+        self.assertNotIn("買牛奶", str(self.events))
+
+    async def test_moved_restart_and_expired_command_not_sent(self):
+        self.setup_ready()
+        task = await self.wait_request()
+        self.assertIsNone((await self.sync(lists={FIRST: [], SECOND: [self.item]}))[1]["command"])
+        with self.assertRaises(HAError):
+            await task
+        self.assertIn(UID, self.bridge.lists[SECOND])
+        task = await self.wait_request()
+        self.counter += 1
+        pkt = self.message(catalog=self.catalog, policy="test-policy", lists={FIRST: [self.item], SECOND: []})
+        pkt["sid"] = "c" * 32
+        self.assertIsNone((await self.post(pkt))[1]["command"])
+        with self.assertRaises(HAError):
+            await task
+        task = await self.wait_request()
+        self.bridge.pending["command"]["expires"] = 0
+        self.assertIsNone((await self.sync())[1]["command"])
+        with self.assertRaises(HAError):
+            await task
+
+    async def test_catalog_only_does_not_clear_or_confirm(self):
+        self.setup_ready()
+        task = await self.wait_request()
+        cmd = (await self.sync())[1]["command"]
+        await self.catalog_only(policy="test-policy", ack={"id": cmd["id"], "saved": True})
+        self.assertFalse(task.done())
+        self.assertIn(UID, self.bridge.lists[FIRST])
+        self.assertEqual(len(self.events), 2)
+        await self.sync(ack={"id": cmd["id"], "saved": False})
+        with self.assertRaises(HAError):
+            await task
+
+    async def test_tamper_and_duplicate_rejected_and_availability_expires(self):
+        self.setup_ready()
+        pkt = self.message(catalog=self.catalog, policy="test-policy", lists={FIRST: [self.item], SECOND: []})
+        self.assertEqual((await self.post(pkt))[0], 200)
+        self.assertEqual((await self.post(pkt))[0], 409)
+        self.assertEqual((await self.post(raw=seal(KEY, app.RESPONSE, self.message()), values=None))[0], 400)
+        self.assertEqual((await self.post(raw=b"0" * 350001, values=None))[0], 413)
+        self.bridge.items_at -= 20
+        self.bridge.refresh_availability()
+        self.assertIsNone(self.bridge.items_at)
+        self.assertIn(UID, self.bridge.lists[FIRST])
+        with self.assertRaises(HAError):
+            await self.bridge.complete(FIRST, UID)
+
+    async def test_disable_selection_does_not_write_icloud(self):
+        self.setup_ready()
+        task = await self.wait_request()
+        self.entry.options = {"names": {SECOND: "測試二"}, "policy": "new"}
+        code, reply = await self.sync()
+        self.assertEqual(code, 200)
+        self.assertEqual(reply["selection"], [SECOND])
+        self.assertIsNone(reply["command"])
+        with self.assertRaises(HAError):
+            await task
+
+    def test_dates_iso(self):
+        self.assertEqual(parse_due("2026-12-11").isoformat(), "2026-12-11")
+        self.assertEqual(parse_due("2026-12-11T18:30:00+08:00").isoformat(), "2026-12-11T18:30:00+08:00")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

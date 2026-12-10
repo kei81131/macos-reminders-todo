@@ -1,0 +1,212 @@
+"""Local, Mac-initiated Reminders bridge with one-time enrollment."""
+import asyncio
+from datetime import timedelta
+import json
+import secrets
+import time
+import uuid
+
+from aiohttp import web
+from cryptography.exceptions import InvalidTag
+
+from homeassistant.components import webhook
+from homeassistant.const import Platform
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
+
+from .protocol import (COMMAND_MS, FRESH_MS, MAX_BOX, PAIR, REQUEST, RESPONSE, REQ_ID,
+                       derive_key, seal, unseal, valid_ack, validate_catalog, validate_header, validate_lists)
+
+DOMAIN = "mac_reminders_bridge"
+SIGNAL = f"{DOMAIN}_snapshot"
+EVENT = "mac_reminders_bridge_test"
+PLATFORMS = [Platform.TODO]
+MAX_ALARMS = 250
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def response(body, status=200):
+    return web.Response(body=body, status=status, content_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+
+
+class Bridge:
+    def __init__(self, hass, entry):
+        self.hass, self.entry = hass, entry
+        self.key = bytes.fromhex(entry.data["key"]) if "key" in entry.data else None
+        self.pairing = None
+        self.last = None
+        self.received = None
+        self.items_at = None
+        self.sid = None
+        self.online = False
+        self.catalog = {}
+        self.lists = {}
+        self.pending = None
+        self.last_alarm_event = None
+
+    @callback
+    def issue_pairing(self, token):
+        self.pairing = (token, time.monotonic() + 600)
+        return token
+
+    @callback
+    def pair_valid(self, token):
+        return self.key is None and self.pairing is not None and time.monotonic() < self.pairing[1] and secrets.compare_digest(self.pairing[0], token)
+
+    @property
+    def selection(self):
+        return self.entry.options.get("names", {})
+
+    @property
+    def writable(self):
+        return self.entry.options.get("write", [])
+
+    @property
+    def policy(self):
+        return self.entry.options.get("policy", "unselected")
+
+    @callback
+    def refresh_availability(self, _=None):
+        clock = time.monotonic()
+        old = (self.online, self.items_at)
+        if self.received is not None and clock - self.received > FRESH_MS / 1000:
+            self.online = False
+        if self.items_at is not None and clock - self.items_at > FRESH_MS / 1000:
+            self.items_at = None
+        if old != (self.online, self.items_at):
+            async_dispatcher_send(self.hass, SIGNAL)
+
+    async def complete(self, slot, uid):
+        self.refresh_availability()
+        if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
+            or slot not in self.writable):
+            raise HomeAssistantError("Mac or list is not ready for completion. Nothing queued.")
+        item = self.lists.get(slot, {}).get(uid)
+        if item is None or item["recurring"]:
+            raise HomeAssistantError("Only existing non-recurring reminders can be completed from HA.")
+        if item["done"]:
+            return
+        if self.pending is not None:
+            raise HomeAssistantError("Another completion is in progress. Please wait.")
+        future = asyncio.get_running_loop().create_future()
+        cmd = {"id": uuid.uuid4().hex, "slot": slot, "uid": uid, "rev": item["rev"], "expires": now_ms() + COMMAND_MS}
+        pending = self.pending = {"command": cmd, "future": future, "sent": False, "sid": self.sid, "policy": self.policy}
+        try:
+            if not await asyncio.wait_for(future, timeout=COMMAND_MS / 1_000 + 3):
+                raise HomeAssistantError("Mac did not confirm completion. Check Apple Reminders before retrying.")
+        except TimeoutError as err:
+            raise HomeAssistantError("Mac did not confirm in time. Check Apple Reminders before retrying.") from err
+        finally:
+            if self.pending is pending:
+                self.pending = None
+
+    def _pair(self, box, now):
+        if self.pairing is None or not self.pair_valid(self.pairing[0]):
+            return response(b"", 403)
+        token = bytes.fromhex(self.pairing[0])
+        payload = unseal(token, PAIR, box)
+        validate_header(payload, now)
+        client = payload.get("client")
+        if not isinstance(client, str) or not REQ_ID.fullmatch(client):
+            raise ValueError("invalid client")
+        key = derive_key(token, client)
+        self.hass.config_entries.async_update_entry(self.entry, data={**self.entry.data, "key": key.hex()})
+        self.key, self.pairing = key, None
+        return response(seal(key, RESPONSE, {"rid": payload["rid"], "paired": True}))
+
+    async def handle(self, hass, _webhook_id, request):
+        try:
+            box = bytearray()
+            async with asyncio.timeout(3):
+                async for chunk in request.content.iter_chunked(16_384):
+                    box.extend(chunk)
+                    if len(box) > MAX_BOX:
+                        return response(b"", 413)
+            now = now_ms()
+            if self.key is None:
+                return self._pair(box, now)
+            data = unseal(self.key, REQUEST, box)
+            validate_header(data, now)
+            catalog = validate_catalog(data.get("catalog"))
+            if data.get("ack") is not None and not valid_ack(data["ack"]):
+                raise ValueError("ack")
+            selected = {k: name for k, name in self.selection.items() if k in catalog}
+            policy_matches = data.get("policy") == self.policy
+            items = data.get("lists") if policy_matches else None
+            if items is not None:
+                items = validate_lists(items, selected)
+                if items.keys() != selected.keys():
+                    raise ValueError("partial scan")
+            ts = data["ts"]
+            if self.last is not None and ts <= self.last:
+                return response(b"", 409)
+        except TimeoutError:
+            return response(b"", 408)
+        except (InvalidTag, ValueError, TypeError, OverflowError, RecursionError):
+            return response(b"", 400)
+        self.last, self.sid, self.catalog = ts, data["sid"], catalog
+        self.received = time.monotonic() - max(0, now - ts) / 1000
+        self.online = True
+        command = None
+        if items is not None:
+            latest = {slot: {row["uid"]: row for row in rows} for slot, rows in items.items()}
+            changed = self.items_at is None or latest != self.lists
+            self.items_at, self.lists = self.received, latest
+            if changed:
+                async_dispatcher_send(hass, SIGNAL)
+            alarms = [{"key": f"{slot}:{item['uid']}", "when_ms": item["alarm"]}
+                      for slot, rows in self.lists.items() for item in rows.values()
+                      if not item["done"] and item["alarm"] is not None and ts - 15000 <= item["alarm"] <= ts + 604800000]
+            # Node-RED must not schedule against an incomplete or oversized scan.
+            if len(alarms) <= MAX_ALARMS and (self.last_alarm_event is None or ts > self.last_alarm_event):
+                self.last_alarm_event = ts
+                hass.bus.async_fire(EVENT, {"type": "recovery_snapshot", "source": "mac-reminders-bridge",
+                    "snapshot_json": "v1:" + json.dumps({"generated_ms": ts, "alarms": alarms}, separators=(",", ":"))})
+        if pending := self.pending:
+            cmd, future = pending["command"], pending["future"]
+            slot, ack = cmd["slot"], data.get("ack")
+            current = self.lists.get(slot, {}).get(cmd["uid"])
+            if not future.done():
+                if pending["sid"] != self.sid or pending["policy"] != self.policy or slot not in self.writable:
+                    future.set_result(False)
+                elif items is not None and pending["sent"] and ack and ack["id"] == cmd["id"]:
+                    future.set_result(bool(ack["saved"] and current and current["done"]))
+                elif items is not None and not pending["sent"]:
+                    if now >= cmd["expires"] or not current or current["recurring"] or current["rev"] != cmd["rev"]:
+                        future.set_result(False)
+                    else:
+                        pending["sent"] = True
+                        command = cmd
+        return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True,
+            "selection": sorted(selected), "policy": self.policy, "command": command}))
+
+
+async def async_setup_entry(hass, entry):
+    bridge = Bridge(hass, entry)
+    wh_id = entry.data["webhook_id"]
+    entry.runtime_data = bridge
+    webhook.async_register(hass, DOMAIN, "Mac reminders local bridge", wh_id, bridge.handle,
+                           local_only=True, allowed_methods=("POST",))
+    entry.async_on_unload(lambda: webhook.async_unregister(hass, wh_id))
+    entry.async_on_unload(async_track_time_interval(hass, bridge.refresh_availability, timedelta(seconds=3)))
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    registry = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if entity.platform == DOMAIN and entity.domain == "todo" and entity.unique_id not in bridge.selection:
+            registry.async_remove(entity.entity_id)
+    return True
+
+
+async def async_unload_entry(hass, entry):
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    if (pending := entry.runtime_data.pending) and not pending["future"].done():
+        pending["future"].set_result(False)
+    return True

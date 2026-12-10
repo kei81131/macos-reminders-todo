@@ -1,0 +1,68 @@
+[
+  {
+    "id": "8de5ab43f6fdae40",
+    "type": "inject",
+    "z": "",
+    "name": "HA bridge tick (1 s)",
+    "props": [
+      {
+        "p": "payload"
+      },
+      {
+        "p": "topic",
+        "vt": "str"
+      }
+    ],
+    "repeat": "1",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "mac-bridge-tick",
+    "payload": "tick",
+    "payloadType": "str",
+    "x": 180,
+    "y": 140,
+    "wires": [
+      [
+        "8de5ab43f6fdae41"
+      ]
+    ]
+  },
+  {
+    "id": "8de5ab43f6fdae41",
+    "type": "function",
+    "z": "",
+    "name": "Mac HA bridge scheduler",
+    "func": "// Long-run parallel test only; seven-day alarm horizon. This output must stay wired to Debug.\nconst now = Date.now();\nconst lease = 18000;\nconst initial = () => ({stale:false, freshAt:null, lastGenerated:null, jobs:{}});\nlet s = context.get('longrun') || initial();\nconst out = [];\nconst emit = (action, fields={}) => {\n    out.push({topic:'mac-reminders-debug-bridge', payload:{action, ...fields}});\n};\nconst keyFields = (key, when) => ({test_key:key, alarm_at:new Date(when).toISOString()});\nconst done = () => { context.set('longrun', s); return out.length ? [out] : null; };\n\nif (msg.topic === 'mac-bridge-tick' && msg.payload === 'tick') {\n    const fresh = s.freshAt !== null && now - s.freshAt <= lease;\n    if (!fresh && s.freshAt !== null && !s.stale) { s.stale = true; emit('FEED_STALE'); }\n    for (const [key, when] of Object.entries(s.jobs)) {\n        if (when > now) continue;\n        delete s.jobs[key];\n        emit(fresh ? 'WOULD_NOTIFY' : 'SUPPRESSED_STALE', {...keyFields(key,when), fired_at:new Date(now).toISOString()});\n    }\n    return out.length ? done() : null;\n}\nconst msgEvent = msg.payload;\nif (msgEvent?.event_type !== 'mac_reminders_bridge_test' || msgEvent.event?.source !== 'mac-reminders-bridge' ||\n    msgEvent.event.type !== 'recovery_snapshot') return null;\n\nconst text = msgEvent.event.snapshot_json;\nlet snapshot;\nif (typeof text === 'string' && text.startsWith('v1:') && text.length <= 50000) {\n    try { snapshot = JSON.parse(text.slice(3)); } catch (_) { /* report below */ }\n}\nconst ts = snapshot?.generated_ms;\nconst arr = snapshot?.alarms;\nif (!Number.isSafeInteger(ts) || !Array.isArray(arr) || arr.length > 250 || now - ts > lease || ts - now > 5000) {\n    emit('SNAPSHOT_REJECTED', {reason:'missing or invalid snapshot, stale timestamp, or clocks differ'});\n    return done();\n}\nif (s.lastGenerated !== null && ts <= s.lastGenerated) return null;\nconst seen = new Set();\nfor (const a of arr) {\n    if (!a || typeof a.key !== 'string' || !/^[a-f0-9]{64}:[a-f0-9]{64}$/.test(a.key) || seen.has(a.key) ||\n        !Number.isSafeInteger(a.when_ms) || a.when_ms < ts - 15000 || a.when_ms > ts + 604800000) {\n        emit('SNAPSHOT_REJECTED', {reason:'invalid or duplicate alarm'});\n        return done();\n    }\n    seen.add(a.key);\n}\nconst interrupted = s.freshAt === null || s.stale || now - s.freshAt > lease;\nif (interrupted) {\n    emit(s.freshAt === null ? 'SYNCED' : 'RECOVERED', {active_alarms:arr.length});\n}\ns.freshAt = Math.min(ts, now);\ns.lastGenerated = ts;\ns.stale = false;\nconst next = {};\nfor (const a of arr) {\n    const previous = s.jobs[a.key];\n    if (interrupted && a.when_ms <= now) continue;\n    if (previous === a.when_ms) { next[a.key] = previous; continue; }\n    if (a.when_ms <= now) continue; // no late notification or replay after restart\n    next[a.key] = a.when_ms;\n    emit(previous === undefined ? 'SCHEDULED' : 'REPLACED', keyFields(a.key,a.when_ms));\n}\nfor (const [key, when] of Object.entries(s.jobs)) {\n    if (next[key] === undefined) emit('CANCELLED', keyFields(key,when));\n}\ns.jobs = next;\nreturn done();",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "context.set('longrun', null);",
+    "finalize": "",
+    "libs": [],
+    "x": 450,
+    "y": 180,
+    "wires": [
+      [
+        "8de5ab43f6fdae42"
+      ]
+    ]
+  },
+  {
+    "id": "8de5ab43f6fdae42",
+    "type": "debug",
+    "z": "",
+    "name": "Mac HA bridge (Debug only)",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 710,
+    "y": 180,
+    "wires": []
+  }
+]
