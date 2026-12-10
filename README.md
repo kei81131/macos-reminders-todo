@@ -1,12 +1,12 @@
 # Mac iCloud Reminders Bridge for Home Assistant
 
-用 Siri 或 iPhone 原生「提醒事項」新增工作，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；你可以逐張清單開啟「喺 HA 勾完成並寫回 iPhone」。Node-RED 通知測試係可選，唔需要停用現有 Microsoft To Do 自動化。
+用 Siri 或 iPhone 新增原生「提醒事項」，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；你可以逐張清單開啟「喺 HA 勾完成並寫回 iPhone」。
 
 **測試版**：Marketplace 安裝最低要求係 HA Core `2026.11.3`，Mac 端設計目標係 macOS Monterey `12.7.2`。未完成 HA、Mac 同 iPhone 嘅實機端到端驗收。建議先用 `Mac test` 清單試，唔好即刻轉走正式通知。
 
 ## 快速安裝：Home Assistant Marketplace
 
-1. 先備份 HA。去 **設定 → Marketplace → Add from link**。如畫面要求連接 GitHub，跟提示完成授權；唔使另外裝舊版 HACS。
+1. 去 **設定 → Marketplace → Add from link**。
 2. 喺 **GitHub link** 貼入以下網址，再按 **Add**：
 
    ```text
