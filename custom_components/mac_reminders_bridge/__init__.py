@@ -18,7 +18,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
 from .protocol import (COMMAND_MS, FRESH_MS, MAX_BOX, PAIR, REQUEST, RESPONSE, REQ_ID,
-                       derive_key, seal, unseal, valid_ack, validate_catalog, validate_header, validate_lists)
+                       derive_key, edit_matches, seal, unseal, valid_ack, validate_catalog, validate_header, validate_lists)
 
 DOMAIN = "mac_reminders_bridge"
 SIGNAL = f"{DOMAIN}_snapshot"
@@ -46,6 +46,7 @@ class Bridge:
         self.items_at = None
         self.sid = None
         self.online = False
+        self.edit_v1 = False
         self.catalog = {}
         self.lists = {}
         self.pending = None
@@ -69,6 +70,10 @@ class Bridge:
         return self.entry.options.get("write", [])
 
     @property
+    def editable(self):
+        return self.entry.options.get("edit", [])
+
+    @property
     def policy(self):
         return self.entry.options.get("policy", "unselected")
 
@@ -84,23 +89,35 @@ class Bridge:
             async_dispatcher_send(self.hass, SIGNAL)
 
     async def complete(self, slot, uid):
+        await self._write(slot, uid)
+
+    async def edit(self, slot, uid, changes):
+        await self._write(slot, uid, changes)
+
+    async def _write(self, slot, uid, changes=None):
+        editing = changes is not None
+        operation = "edit" if editing else "complete"
+        allowed = slot in self.editable and self.edit_v1 if editing else slot in self.writable
         self.refresh_availability()
         if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
-            or slot not in self.writable):
-            raise HomeAssistantError("Mac or list is not ready for completion. Nothing queued.")
+            or not allowed):
+            raise HomeAssistantError(f"Mac or list is not ready to {operation} this reminder. Nothing queued.")
         item = self.lists.get(slot, {}).get(uid)
-        if item is None or item["recurring"]:
-            raise HomeAssistantError("Only existing non-recurring reminders can be completed from HA.")
+        if item is None or item["recurring"] or (editing and item["done"]):
+            raise HomeAssistantError(f"Cannot {operation} this reminder from HA. Use Apple Reminders.")
         if item["done"]:
             return
         if self.pending is not None:
-            raise HomeAssistantError("Another completion is in progress. Please wait.")
+            raise HomeAssistantError("Another reminder change is in progress. Please wait.")
         future = asyncio.get_running_loop().create_future()
         cmd = {"id": uuid.uuid4().hex, "slot": slot, "uid": uid, "rev": item["rev"], "expires": now_ms() + COMMAND_MS}
-        pending = self.pending = {"command": cmd, "future": future, "sent": False, "sid": self.sid, "policy": self.policy}
+        if editing:
+            cmd["changes"] = changes
+        pending = self.pending = {"command": cmd, "future": future, "sent": False, "sid": self.sid,
+                                  "policy": self.policy, "before": item}
         try:
             if not await asyncio.wait_for(future, timeout=COMMAND_MS / 1_000 + 3):
-                raise HomeAssistantError("Mac did not confirm completion. Check Apple Reminders before retrying.")
+                raise HomeAssistantError(f"Mac did not confirm the {operation} (item changed, unsupported alarm, or save failed). Check Apple Reminders before retrying.")
         except TimeoutError as err:
             raise HomeAssistantError("Mac did not confirm in time. Check Apple Reminders before retrying.") from err
         finally:
@@ -151,16 +168,20 @@ class Bridge:
             return response(b"", 408)
         except (InvalidTag, ValueError, TypeError, OverflowError, RecursionError):
             return response(b"", 400)
+        had_edit = self.edit_v1
+        if data.get("edit_v1") is not True or self.sid != data["sid"]:
+            self.edit_v1 = False
+        if items is not None:
+            self.edit_v1 = data.get("edit_v1") is True
         self.last, self.sid, self.catalog = ts, data["sid"], catalog
         self.received = time.monotonic() - max(0, now - ts) / 1000
         self.online = True
-        command = None
+        command = edit_command = None
+        changed = False
         if items is not None:
             latest = {slot: {row["uid"]: row for row in rows} for slot, rows in items.items()}
             changed = self.items_at is None or latest != self.lists
             self.items_at, self.lists = self.received, latest
-            if changed:
-                async_dispatcher_send(hass, SIGNAL)
             alarms = [{"key": f"{slot}:{item['uid']}", "when_ms": item["alarm"]}
                       for slot, rows in self.lists.items() for item in rows.values()
                       if not item["done"] and item["alarm"] is not None and ts - 15000 <= item["alarm"] <= ts + 604800000]
@@ -169,23 +190,34 @@ class Bridge:
                 self.last_alarm_event = ts
                 hass.bus.async_fire(EVENT, {"type": "recovery_snapshot", "source": "mac-reminders-bridge",
                     "snapshot_json": "v1:" + json.dumps({"generated_ms": ts, "alarms": alarms}, separators=(",", ":"))})
+        if changed or had_edit != self.edit_v1:
+            async_dispatcher_send(hass, SIGNAL)
         if pending := self.pending:
             cmd, future = pending["command"], pending["future"]
             slot, ack = cmd["slot"], data.get("ack")
             current = self.lists.get(slot, {}).get(cmd["uid"])
+            editing = "changes" in cmd
+            allowed = slot in self.editable and self.edit_v1 if editing else slot in self.writable
             if not future.done():
-                if pending["sid"] != self.sid or pending["policy"] != self.policy or slot not in self.writable:
+                if pending["sid"] != self.sid or pending["policy"] != self.policy or not allowed:
                     future.set_result(False)
                 elif items is not None and pending["sent"] and ack and ack["id"] == cmd["id"]:
-                    future.set_result(bool(ack["saved"] and current and current["done"]))
+                    confirmed = (edit_matches(current, cmd["changes"], pending["before"])
+                                 if editing else current and current["done"])
+                    future.set_result(bool(ack["saved"] and confirmed))
                 elif items is not None and not pending["sent"]:
-                    if now >= cmd["expires"] or not current or current["recurring"] or current["rev"] != cmd["rev"]:
+                    if (now >= cmd["expires"] or not current or current["recurring"]
+                        or current["rev"] != cmd["rev"] or (editing and current["done"])):
                         future.set_result(False)
                     else:
                         pending["sent"] = True
-                        command = cmd
+                        if editing:
+                            # The old Mac decoder ignores this separate field; never give it an edit as a completion.
+                            edit_command = cmd
+                        else:
+                            command = cmd
         return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True,
-            "selection": sorted(selected), "policy": self.policy, "command": command}))
+            "selection": sorted(selected), "policy": self.policy, "command": command, "edit_command": edit_command}))
 
 
 async def async_setup_entry(hass, entry):

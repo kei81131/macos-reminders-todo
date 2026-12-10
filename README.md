@@ -1,6 +1,6 @@
 # Mac iCloud Reminders Bridge for Home Assistant
 
-用 Siri 或 iPhone 新增原生「提醒事項」，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；你可以逐張清單開啟「喺 HA 勾完成並寫回 iPhone」。
+用 Siri 或 iPhone 新增原生「提醒事項」，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；可以逐張清單授權喺 HA 勾完成，亦可以另外授權喺 HA 原生「Edit item」改標題、日期及時間，再寫回 iPhone。
 
 **測試版**：Marketplace 安裝最低要求係 HA Core `2026.11.3`，Mac 端設計目標係 macOS Monterey `12.7.2`。未完成 HA、Mac 同 iPhone 嘅實機端到端驗收。建議先用 `Mac test` 清單試，唔好即刻轉走正式通知。
 
@@ -26,17 +26,32 @@
 
 喺 GitHub repo 揀 **Code → Download ZIP**，解壓後將 `custom_components/mac_reminders_bridge/` 整個資料夾複製入 HA 嘅 `/config/custom_components/`，然後重啟 HA Core。Marketplace 同手動安裝揀一種就得。
 
+## 已安裝 0.2.x：保留配對升級至 0.3.0
+
+1. **HA**：先備份，經 **設定 → 更新** 更新整合，再重啟 HA Core。手動安裝嘅用戶改為由新版 ZIP 更新 `custom_components/mac_reminders_bridge/`。Marketplace 顯示嘅下載版本可能係短 commit ID。
+2. **Mac**：下載新版 GitHub ZIP，喺 Mac 解壓。用原來已配對嘅 macOS 用戶開 Terminal，`cd` 入新版資料夾，執行 `/bin/bash Install-Bridge.sh --upgrade`。腳本會編譯、自檢、備份舊 App，再換新 App；如 macOS 再問權限，請允許「提醒事項」。**唔好先卸載，唔需要重新配對，亦唔需要再貼 webhook。**
+3. **HA**：等橋接重新同步，再入整合嘅 **設定 → Select iCloud lists and write permissions**。保留原有勾完成權限；喺 **Allow editing title, date and time for these selected lists** 先只揀 `Mac test`。舊 Mac 程式仍可讀取及勾完成，但未升級前唔會顯示 HA 嘅日期／時間編輯欄。
+
+如要退回舊 Mac App，用升級完印出嘅 `/bin/bash Install-Bridge.sh --rollback backup.ID`（將 `backup.ID` 換成該次實際名稱）。HA 可以同舊 Mac 繼續同步及勾完成，唔一定要一齊回退。退回程式唔會撤銷已寫入 iCloud 嘅修改。
+
 ## 安裝後設定 HA 同配對 Mac
 
 1. **HA**：去 **設定 → 裝置與服務 → 新增整合 → Mac iCloud Reminders Bridge**，輸入 Mac 可達嘅 **HA** 內網網址（例如 `http://192.168.1.10:8123`，唔係 Mac IP；亦支援 Mac 信任嘅 HTTPS）。唔需要 SSH，亦唔使開入站 Mac port。
 2. **Mac**：喺 GitHub repo 揀 **Code → Download ZIP**，喺 Mac 解壓。將 `Install-Bridge.sh` 同 `Bridge.swift` 保持喺同一個資料夾（需要包含 Swift 嘅 Command Line Tools）。喺已登入桌面嘅 Terminal 用 `cd` 入解壓後嘅資料夾，再執行 `/bin/bash Install-Bridge.sh`。如有提示，允許存取「提醒事項」。想先離線編譯及檢查，可先跑 `/bin/bash Install-Bridge.sh --self-test`。如果 Mac 冇任何可識別嘅 iCloud 清單，安裝會停喺配對之前。
 3. **HA 整合 → 設定 → Pair this Mac for the first time**，複製畫面顯示嘅整行（包括 `#` 後面），貼入 Mac 安裝提示，按 Enter。唔好將連結打開或貼入聊天、截圖、GitHub；輸入隱藏。連結 10 分鐘內或首次成功交換後失效，HA 重啟亦會令未使用嘅連結失效。Mac 留下一個獨立登入代理；同一用戶登入後會自啟。**Mac 停喺登入畫面唔會跑。** 唔需要修改 FileVault 或自動登入。
-4. **返 HA → 設定 → Select iCloud lists and completion permissions**。第一欄揀要同步嘅清單；第二欄留空就係全部唯讀，或者特別揀已同步清單容許 HA 勾完成。存檔時只重載呢個整合，唔使再重啟整部 HA。返「待辦事項」確認 `iCloud - …` 清單同內容。之後加／取消清單喺同一個畫面，唔使返 Mac 配對。
+4. **返 HA → 設定 → Select iCloud lists and write permissions**。第一欄揀要同步嘅清單；第二欄授權勾完成，第三欄授權標題／日期／時間編輯。後兩欄都留空就係唯讀。存檔時只重載呢個整合，唔使再重啟整部 HA。返「待辦事項」確認 `iCloud - …` 清單同內容。之後加／取消清單喺同一個畫面，唔使返 Mac 配對。
+
+## HA 原生「Edit item」：第一階段
+
+- 只編輯**未完成、非重複**提醒；支援改名、日期、時間及清除日期。只改名唔改鬧鐘。改成指定時間會設定同一時間嘅一般到點鬧鐘；只揀日期唔會新增午夜鬧鐘。要由「有時間」改做「只得日期」，可先清除日期並儲存，再重開只揀日期，避免 HA 原生視窗保留舊時間狀態。
+- 改期只適用於原本冇鬧鐘，或者只有一個同原本到期時間一致嘅一般絕對時間鬧鐘。遇到相對時間、提前響、地點或多個鬧鐘，請用 Apple 提醒事項改期，避免覆蓋原設定。如果 HA 顯示 Mac 未確認，先查 Mac/iPhone 先好重試；可能已儲存但回傳未吻合。
+- 日期／時間畫面按 HA 瀏覽器時區顯示；測試時建議 HA 裝置同 iPhone 用同一時區。改期同勾完成要分兩次儲存。唔支援新增、刪除、重開已完成工作、重複或跨清單移動。
 
 ## 驗收順序
 
 - 先揀 `Mac test` 同另一個 iCloud 測試清單，睇 HA 見到兩個 `todo.*`。由 Siri 加一項**冇揀時間**嘅工作，確認正確清單出現。取消選擇其中一個，HA 實體應移除，但 Mac/iPhone 清單同工作唔變。重新加入後可以由同步重建；唔建議試跑時將臨時實體綁到正式自動化。若 Mac 重建 iCloud 資料庫後識別碼變化，要喺 HA 重揀，唔會按同名自動配對。
-- 確認要測試嘅清單先開寫回：用一項非重複工作喺 HA 勾完成，量度更新到 iPhone 嘅時間；改名、刪除、改日期、重新開啟、重複工作寫回仍不支援。Mac 只改 EventKit 完成欄位。逾時或確認遺失時先查 iPhone，實際可能已儲存；唔好反覆勾。
+- 確認要測試嘅清單先開寫回：用一項非重複工作喺 HA 勾完成，量度更新到 iPhone 嘅時間；勾完成唔會改名、改期或刪除項目。逾時或確認遺失時先查 iPhone，實際可能已儲存；唔好反覆勾。
+- 喺 HA 用 `Mac test` 揀一項設有時間嘅普通提醒：先淨係改名，確認 iPhone 時間冇變；再將時間由未來約 3 分鐘改做未來約 6 分鐘，核對 iPhone 時間同 Node-RED Debug 對同一 `test_key` 只保留新排程（`REPLACED`）。到舊時間唔應有 `WOULD_NOTIFY`，到新時間應只出一次。再試一項只揀日期同清除日期，確認冇午夜排程。測試期間唔好停用原有通知。
 - **Node-RED（可選）**：只匯入 `NodeRED-Debug-Bridge.json`，新增 `Events: all`，Event Type 設為 `mac_reminders_bridge_test`，接 `Mac HA bridge scheduler`。輸出只接 `Mac HA bridge (Debug only)`。用約 3–5 分鐘後嘅鬧鐘測試：等 `SCHEDULED`，HA 勾完成再睇 `CANCELLED`；同 `test_key` 到原定時間無 `WOULD_NOTIFY`。控制組唔打勾應有一次 `WOULD_NOTIFY`。兩者都唔會發真通知，原有 Microsoft To Do 照常。
 - reboot Mac → 登入同一用戶 → `/bin/bash Install-Bridge.sh --status`。查較新嘅 `STARTED`、`SYNCED` 同 PID，HA 應自動重現資料。限登入後執行，離線期間唔會重播過期通知。
 

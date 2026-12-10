@@ -2,6 +2,8 @@
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import json
 from enum import IntFlag, StrEnum
 import sys
 from types import ModuleType, SimpleNamespace
@@ -25,6 +27,8 @@ class Status(StrEnum):
 
 class Feature(IntFlag):
     UPDATE_TODO_ITEM = 2
+    SET_DUE_DATE_ON_ITEM = 16
+    SET_DUE_DATETIME_ON_ITEM = 32
 
 
 @dataclass
@@ -63,7 +67,7 @@ module("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a: None
 module("homeassistant.helpers.event", async_track_time_interval=lambda *a: None)
 
 from custom_components import mac_reminders_bridge as app
-from custom_components.mac_reminders_bridge.protocol import derive_key, seal, unseal, parse_due
+from custom_components.mac_reminders_bridge.protocol import derive_key, seal, unseal, parse_due, editable_due, same_due
 from custom_components.mac_reminders_bridge.todo import PilotTodo
 
 TOKEN = "7" * 64
@@ -221,6 +225,140 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     def test_dates_iso(self):
         self.assertEqual(parse_due("2026-12-11").isoformat(), "2026-12-11")
         self.assertEqual(parse_due("2026-12-11T18:30:00+08:00").isoformat(), "2026-12-11T18:30:00+08:00")
+
+
+    async def prepare_edit(self, **fields):
+        self.setup_ready()
+        self.entry.options["edit"] = [FIRST]
+        self.item.update(fields)
+        await self.sync(edit_v1=True)
+        return PilotTodo(self.bridge, FIRST, "test")
+
+    def updated_item(self, **fields):
+        fields = {"uid": UID, "summary": self.item["title"], "due": parse_due(self.item["due"]),
+                  "status": Status.NEEDS_ACTION, **fields}
+        return Item(**fields)
+
+    async def send_edit(self, entity, **fields):
+        task = asyncio.create_task(entity.async_update_todo_item(self.updated_item(**fields)))
+        await asyncio.sleep(0)
+        code, reply = await self.sync(edit_v1=True)
+        self.assertEqual(code, 200)
+        self.assertIsNone(reply["command"])
+        self.assertIsNotNone(reply["edit_command"])
+        return task, reply["edit_command"]
+
+    def alarms(self):
+        return json.loads(self.events[-1][1]["snapshot_json"][3:])["alarms"]
+
+    async def test_old_mac_stays_completion_only_then_edit_features_enable(self):
+        self.setup_ready()
+        self.entry.options["edit"] = [FIRST]
+        await self.sync()  # Old bridge sends no edit capability.
+        entity = PilotTodo(self.bridge, FIRST, "test")
+        self.assertEqual(entity._attr_supported_features, Feature.UPDATE_TODO_ITEM)
+        with self.assertRaisesRegex(HAError, "updated Mac bridge"):
+            await entity.async_update_todo_item(self.updated_item(summary="new"))
+        await self.sync(edit_v1=True)
+        entity._refresh()
+        self.assertTrue(entity._attr_supported_features & Feature.SET_DUE_DATE_ON_ITEM)
+        self.assertTrue(entity._attr_supported_features & Feature.SET_DUE_DATETIME_ON_ITEM)
+        await self.sync(edit_v1=False)
+        entity._refresh()
+        self.assertEqual(entity._attr_supported_features, Feature.UPDATE_TODO_ITEM)
+
+    async def test_title_only_preserves_alarm_and_due_with_offset(self):
+        entity = await self.prepare_edit(due="2026-12-11T18:30:00+08:00")
+        utc = datetime.fromisoformat("2026-12-11T10:30:00Z")
+        task, cmd = await self.send_edit(entity, summary="改名", due=utc)
+        self.assertEqual(cmd["changes"], {"title": "改名"})
+        previous = self.alarms()
+        self.item["title"] = "改名"
+        await self.sync(edit_v1=True, ack={"id": cmd["id"], "saved": True})
+        await task
+        self.assertEqual(previous, self.alarms())
+
+    async def test_time_change_replaces_alarm_without_touching_title(self):
+        now = datetime.fromtimestamp(app.now_ms() / 1000, timezone.utc).replace(microsecond=0)
+        old, new = now + timedelta(minutes=2), now + timedelta(minutes=8)
+        entity = await self.prepare_edit(due=old.isoformat(), alarm=int(old.timestamp()) * 1000)
+        previous = self.alarms()
+        task, cmd = await self.send_edit(entity, due=new.astimezone(timezone(timedelta(hours=8))))
+        self.assertEqual(cmd["changes"], {"due": new.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        self.assertEqual(self.alarms(), previous)
+        self.item.update(due=new.isoformat(), alarm=int(new.timestamp()) * 1000)
+        await self.sync(edit_v1=True, ack={"id": cmd["id"], "saved": True})
+        await task
+        self.assertEqual(self.alarms(), [{"key": previous[0]["key"], "when_ms": int(new.timestamp()) * 1000}])
+
+    async def test_date_only_and_clear_have_no_alarm(self):
+        entity = await self.prepare_edit()
+        task, cmd = await self.send_edit(entity, due=date(2028, 2, 29), summary="全天")
+        self.assertEqual(cmd["changes"], {"title": "全天", "due": "2028-02-29"})
+        self.item.update(due="2028-02-29", alarm=None, title="全天")
+        await self.sync(edit_v1=True, ack={"id": cmd["id"], "saved": True})
+        await task
+        self.assertEqual(self.alarms(), [])
+        task, cmd = await self.send_edit(entity, due=None)
+        self.assertEqual(cmd["changes"], {"due": None})
+        self.item["due"] = None
+        await self.sync(edit_v1=True, ack={"id": cmd["id"], "saved": True})
+        await task
+        self.assertEqual(self.alarms(), [])
+
+    async def test_ack_with_wrong_alarm_or_missing_write_is_not_success(self):
+        entity = await self.prepare_edit()
+        task, cmd = await self.send_edit(entity, due=date(2028, 2, 29))
+        self.item["due"] = "2028-02-29"  # The old alarm was not removed.
+        await self.sync(edit_v1=True, ack={"id": cmd["id"], "saved": True})
+        with self.assertRaisesRegex(HAError, "did not confirm"):
+            await task
+        task, cmd = await self.send_edit(entity, summary="new")
+        await self.sync(edit_v1=True, ack={"id": cmd["id"], "saved": False})
+        with self.assertRaisesRegex(HAError, "did not confirm"):
+            await task
+
+    async def test_permissions_and_unsupported_states_are_independent(self):
+        entity = await self.prepare_edit()
+        self.entry.options["write"] = []
+        with self.assertRaisesRegex(HAError, "Completion is not allowed"):
+            await entity.async_update_todo_item(self.updated_item(status=Status.COMPLETED))
+        with self.assertRaisesRegex(HAError, "separately"):
+            await entity.async_update_todo_item(self.updated_item(status=Status.COMPLETED, summary="new"))
+        with self.assertRaisesRegex(HAError, "non-empty"):
+            await entity.async_update_todo_item(self.updated_item(summary=" "))
+        with self.assertRaisesRegex(HAError, "Unsupported due date"):
+            await entity.async_update_todo_item(self.updated_item(due=datetime(2028, 3, 1)))
+        for flag in ("recurring", "done"):
+            self.item[flag] = True
+            await self.sync(edit_v1=True)
+            with self.assertRaisesRegex(HAError, "incomplete, non-recurring"):
+                await entity.async_update_todo_item(self.updated_item(summary="new"))
+            self.item[flag] = False
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_edit_not_sent_if_revision_or_permission_changes(self):
+        entity = await self.prepare_edit()
+        for flag in ("revision", "permission"):
+            task = asyncio.create_task(entity.async_update_todo_item(self.updated_item(summary="new")))
+            await asyncio.sleep(0)
+            if flag == "revision":
+                self.item["rev"] = "e" * 64
+            else:
+                self.entry.options["edit"] = []
+            _, reply = await self.sync(edit_v1=True)
+            self.assertIsNone(reply["edit_command"])
+            self.assertIsNone(reply["command"])
+            with self.assertRaises(HAError):
+                await task
+
+    def test_due_parser_rejects_fractional_and_non_aware_times(self):
+        for bad in (datetime(2028, 3, 1), datetime(2028, 3, 1, microsecond=5, tzinfo=timezone.utc)):
+            with self.assertRaises(ValueError):
+                editable_due(bad)
+        local = datetime.fromisoformat("2026-12-11T18:30:00+08:00")
+        self.assertEqual(editable_due(local), "2026-12-11T10:30:00Z")
+        self.assertFalse(same_due(local, local.date()))
 
 
 if __name__ == "__main__":

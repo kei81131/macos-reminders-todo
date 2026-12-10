@@ -1,6 +1,6 @@
 """Shared wire rules for the local encrypted pilot. No HA imports."""
 import base64
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 import hmac
 import json
 import os
@@ -47,6 +47,40 @@ def parse_due(value):
     if due.tzinfo is None:
         raise ValueError("due offset")
     return due
+
+def editable_due(value):
+    """Encode a calendar day or a whole-second instant for a Mac edit."""
+    if isinstance(value, datetime):
+        if value.utcoffset() is None or value.microsecond:
+            raise ValueError("expected a whole-second due time with a time zone")
+        value = value.astimezone(UTC)
+        if not 0 <= value.timestamp() < 253402300799:
+            raise ValueError("due time out of range")
+        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(value, date):
+        return value.isoformat()
+    if value is not None:
+        raise ValueError("due date")
+    return None
+
+
+def same_due(a, b):
+    # Comparing local datetimes sharing a ZoneInfo can ignore the DST fold.
+    if isinstance(a, datetime) and isinstance(b, datetime):
+        return a.utcoffset() is not None and b.utcoffset() is not None and a.astimezone(UTC) == b.astimezone(UTC)
+    return a == b
+
+
+def edit_matches(row, changes, before):
+    if not row or row["done"] or row["recurring"] or row["title"] != changes.get("title", before["title"]):
+        return False
+    expected = parse_due(changes.get("due", before.get("due")))
+    if "due" not in changes:
+        alarm = before.get("alarm")
+    else:
+        alarm = int(expected.timestamp()) * 1000 if isinstance(expected, datetime) else None
+    return same_due(parse_due(row.get("due")), expected) and row.get("alarm") == alarm
+
 
 PAIR = b"mac-reminders-bridge/v2/enroll"
 REQUEST = b"mac-reminders-bridge/v2/request"

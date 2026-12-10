@@ -67,9 +67,72 @@ private struct Row: Encodable {
     let alarm: Int64?
 }
 private struct Ack: Encodable { let id: String; let saved: Bool }
-private struct Snapshot: Encodable { let v = 2; let ts: Int64; let rid: String; let sid: String; let catalog: [String: String]; let policy: String?; let lists: [String: [Row]]?; let ack: Ack? }
+private struct Snapshot: Encodable { let v = 2; let edit_v1 = true; let ts: Int64; let rid: String; let sid: String; let catalog: [String: String]; let policy: String?; let lists: [String: [Row]]?; let ack: Ack? }
 private struct Command: Decodable { let id: String; let slot: String; let uid: String; let rev: String; let expires: Int64 }
-private struct Reply: Decodable { let rid: String; let paired: Bool; let selection: [String]?; let policy: String?; let command: Command? }
+private struct EditChanges: Decodable {
+    let title: String?
+    let hasDue: Bool
+    let due: String?
+    enum CodingKeys: String, CodingKey { case title, due }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        title = try fields.decodeIfPresent(String.self, forKey: .title)
+        hasDue = fields.contains(.due)
+        due = try fields.decodeIfPresent(String.self, forKey: .due)
+    }
+}
+private struct EditCommand: Decodable {
+    let request: Command
+    let changes: EditChanges
+    enum CodingKeys: String, CodingKey { case changes }
+    init(from decoder: Decoder) throws {
+        request = try Command(from: decoder)
+        changes = try decoder.container(keyedBy: CodingKeys.self).decode(EditChanges.self, forKey: .changes)
+    }
+}
+private struct Reply: Decodable {
+    let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
+    let command: Command?; let edit_command: EditCommand?
+}
+
+private struct DueUpdate {
+    let components: DateComponents?
+    let alarm: Date?
+
+    static func parse(_ value: String?, timeZone: TimeZone) -> DueUpdate? {
+        guard let text = value else { return DueUpdate(components: nil, alarm: nil) }
+        var cal = Calendar(identifier: .gregorian)
+        let utc = TimeZone(secondsFromGMT: 0)!
+        if text.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil {
+            let parts = text.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 3, (1...9999).contains(parts[0]) else { return nil }
+            cal.timeZone = utc
+            var day = DateComponents(calendar: cal, year: parts[0], month: parts[1], day: parts[2])
+            guard day.isValidDate(in: cal) else { return nil }
+            day.timeZone = nil  // Calendar day, not midnight and not an alarm.
+            return DueUpdate(components: day, alarm: nil)
+        }
+        guard text.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"#, options: .regularExpression) != nil else { return nil }
+        let formatter = ISO8601DateFormatter()
+        guard let instant = formatter.date(from: text), formatter.string(from: instant) == text,
+              instant.timeIntervalSince1970 >= 0, instant.timeIntervalSince1970 < 253402300799 else { return nil }
+        cal.timeZone = timeZone
+        let parts: Set<Calendar.Component> = [.calendar, .timeZone, .year, .month, .day, .hour, .minute, .second]
+        var components = cal.dateComponents(parts, from: instant)
+        if cal.date(from: components) != instant {  // Repeated local hour during a DST transition.
+            cal.timeZone = utc
+            components = cal.dateComponents(parts, from: instant)
+        }
+        return DueUpdate(components: components, alarm: instant)
+    }
+}
+
+private func safeToReschedule(_ alarms: [EKAlarm], due: String?) -> Bool {
+    guard !alarms.isEmpty else { return true }
+    guard alarms.count == 1, let alarm = alarms.first, alarm.type == .display,
+          alarm.structuredLocation == nil, let date = alarm.absoluteDate else { return false }
+    return ISO8601DateFormatter().string(from: date) == due
+}
 
 private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -149,8 +212,10 @@ private final class Pilot {
         let title = (item.title ?? "").unicodeScalars.prefix(180).map { String($0) }.joined()
         let revision = hash("\(uid)|\(item.calendar.calendarIdentifier)|\(item.isCompleted)|\(item.lastModifiedDate?.timeIntervalSinceReferenceDate ?? 0)")
         let alarm = (item.alarms ?? []).filter { $0.structuredLocation == nil }.compactMap { $0.absoluteDate }.min()
-        return Row(uid: uid, rev: revision, title: title, done: item.isCompleted,
-                   recurring: item.hasRecurrenceRules, due: due(item), alarm: alarm.map { ms($0) })
+        let date = due(item)
+        let version = hash([revision, title, date ?? "", alarm.map { String(ms($0)) } ?? ""].joined(separator: "|"))
+        return Row(uid: uid, rev: version, title: title, done: item.isCompleted,
+                   recurring: item.hasRecurrenceRules, due: date, alarm: alarm.map { ms($0) })
     }
 
     private func fetch(_ lists: [EKCalendar], then: @escaping ([EKReminder]?) -> Void) {
@@ -246,19 +311,24 @@ private final class Pilot {
                 let changed = self.selected != Set(listIDs) || self.policy != newPolicy
                 self.selected = Set(listIDs); self.policy = newPolicy
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
-                guard let command = reply.command, self.selected.contains(command.slot) else {
+                if !changed, let edit = reply.edit_command, reply.command == nil,
+                   self.selected.contains(edit.request.slot) {
+                    self.write(config, edit.request, changes: edit.changes)
+                } else if !changed, let command = reply.command, reply.edit_command == nil,
+                          self.selected.contains(command.slot) {
+                    self.write(config, command)
+                } else {
                     if changed { self.again = true }
-                    self.finish(config); return
+                    self.finish(config)
                 }
-                self.complete(config, command)
             }
         }.resume()
     }
 
-    private func complete(_ config: Pairing, _ command: Command) {
+    private func write(_ config: Pairing, _ command: Command, changes: EditChanges? = nil) {
         func report(_ saved: Bool) {
             ack = Ack(id: command.id, saved: saved)
-            log(saved ? "SAVED: completion only; sending refreshed state." : "REJECTED: expired, stale, recurring, moved, or EventKit save failed.")
+            log(saved ? "SAVED: sending refreshed state." : "REJECTED: expired, stale, unsupported reminder or alarm, or EventKit save failed.")
             again = true; finish(config)
         }
         guard command.expires > ms(), command.expires <= ms() + 13_000,
@@ -269,9 +339,27 @@ private final class Pilot {
                   let item = items?.first(where: { hash($0.calendarItemIdentifier) == command.uid }),
                   item.calendar.calendarIdentifier == current.calendarIdentifier,
                   !item.hasRecurrenceRules, self.row(item).rev == command.rev else { report(false); return }
-            if item.isCompleted { report(true); return }
-            // Deliberately do not set title, notes, dates, alarms or calendar, and never remove items.
-            item.isCompleted = true
+            if let edit = changes {
+                guard !item.isCompleted, edit.title != nil || edit.hasDue else { report(false); return }
+                if let title = edit.title {
+                    guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          title.unicodeScalars.count <= 180 else { report(false); return }
+                }
+                if edit.hasDue {
+                    let alarms = item.alarms ?? []
+                    guard safeToReschedule(alarms, due: self.due(item)),
+                          let update = DueUpdate.parse(edit.due, timeZone: item.dueDateComponents?.timeZone ?? .current) else {
+                        report(false); return
+                    }
+                    item.dueDateComponents = update.components
+                    // Only an ordinary aligned alarm (or no alarm) is supported in phase one.
+                    item.alarms = update.alarm.map { [EKAlarm(absoluteDate: $0)] }
+                }
+                if let title = edit.title { item.title = title }
+            } else {
+                if item.isCompleted { report(true); return }
+                item.isCompleted = true
+            }
             do { try self.store.save(item, commit: true); report(true) }
             catch { self.store.reset(); report(false) }
         }
@@ -347,7 +435,28 @@ if args.count == 2 && args[1] == "--self-test" {
           endpoint("http://192.168.1.10:8123/api/webhook/" + demo) != nil,
           endpoint("http://example.org/api/webhook/" + demo) == nil,
           endpoint("https://example.org/api/webhook/" + demo + "?bad=1") == nil else { exit(1) }
-    print("PASS: offline encryption and webhook validation"); exit(0)
+    let hk = TimeZone(identifier: "Asia/Hong_Kong")!
+    let day = DueUpdate.parse("2028-02-29", timeZone: hk)
+    let timed = DueUpdate.parse("2028-02-29T13:00:00Z", timeZone: hk)
+    let clear = DueUpdate.parse(nil, timeZone: hk)
+    guard let date = timed?.alarm else { exit(1) }
+    let aligned = EKAlarm(absoluteDate: date)
+    let other = EKAlarm(absoluteDate: date.addingTimeInterval(-60))
+    let eastern = TimeZone(identifier: "America/New_York")!
+    let fold = DueUpdate.parse("2026-11-01T06:30:00Z", timeZone: eastern)
+    let foldDate = fold.flatMap { $0.components }.flatMap { $0.calendar?.date(from: $0) }
+    let clearIsValid = clear.map { $0.components == nil && $0.alarm == nil } ?? false
+    guard day?.components?.day == 29, day?.components?.hour == nil, day?.alarm == nil,
+          DueUpdate.parse("2027-02-29", timeZone: hk) == nil,
+          timed?.components?.hour == 21, clearIsValid, foldDate != nil, foldDate == fold?.alarm,
+          safeToReschedule([], due: nil), safeToReschedule([aligned], due: "2028-02-29T13:00:00Z"),
+          !safeToReschedule([other], due: "2028-02-29T13:00:00Z"),
+          !safeToReschedule([aligned, other], due: "2028-02-29T13:00:00Z"),
+          !safeToReschedule([EKAlarm(relativeOffset: -60)], due: "2028-02-29T13:00:00Z"),
+          let omit = try? JSONDecoder().decode(EditChanges.self, from: Data(#"{"title":"Rename"}"#.utf8)), !omit.hasDue,
+          let clearField = try? JSONDecoder().decode(EditChanges.self, from: Data(#"{"due":null}"#.utf8)),
+          clearField.hasDue, clearField.due == nil else { exit(1) }
+    print("PASS: offline encryption, webhook, date, and alarm validation"); exit(0)
 }
 private let pilot = Pilot()
 private let nsapp = NSApplication.shared
