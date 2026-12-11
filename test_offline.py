@@ -1,7 +1,7 @@
 """Offline bridge tests using stub Home Assistant/aiohttp; real AES-GCM, no network."""
 import asyncio
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 import json
 from enum import IntFlag, StrEnum
@@ -27,7 +27,8 @@ class Status(StrEnum):
 
 
 class Feature(IntFlag):
-    UPDATE_TODO_ITEM = 2
+    DELETE_TODO_ITEM = 2
+    UPDATE_TODO_ITEM = 4
     SET_DUE_DATE_ON_ITEM = 16
     SET_DUE_DATETIME_ON_ITEM = 32
 
@@ -763,6 +764,125 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HAError):
             await self.bridge.reopen(FIRST, UID, row["rev"])
         self.assertIsNone(self.bridge.pending)
+
+    async def test_native_history_option_is_independent_and_updates_existing_entities(self):
+        self.setup_ready()  # No Mac connection needed to configure it.
+        self.entry.entry_id = "bridge"
+        self.entry.async_on_unload = Mock()
+        self.entry.add_update_listener = Mock()
+        self.hass.config_entries.async_schedule_reload = Mock()
+        await app._async_setup_editor_options(self.hass, self.entry)
+        listener = self.entry.add_update_listener.call_args.args[0]
+        flow = BridgeOptions()
+        flow.config_entry = self.entry
+        flow.async_show_menu = lambda **kw: kw
+        flow.async_show_form = lambda **kw: kw
+        flow.async_create_entry = lambda **kw: kw["data"]
+        self.assertIn("native_history", (await flow.async_step_init())["menu_options"])
+        opt = app.OPT_SHOW_NATIVE_HISTORY
+        self.assertEqual((await flow.async_step_native_history())["data_schema"], {(opt, "False"): bool})
+        original = deepcopy(self.entry.options)
+        with patch.object(app, "async_dispatcher_send") as dispatch:
+            self.entry.options = await flow.async_step_native_history({opt: True})
+            self.assertEqual(self.entry.options, {**original, opt: True})
+            self.assertIn((opt, "True"), (await flow.async_step_native_history())["data_schema"])
+            await listener(self.hass, self.entry)
+            await listener(self.hass, self.entry)
+            dispatch.assert_called_once_with(self.hass, app.SIGNAL)
+            self.entry.options = await flow.async_step_native_history({opt: False})
+            await listener(self.hass, self.entry)
+            self.assertEqual(dispatch.call_count, 2)
+        self.hass.config_entries.async_schedule_reload.assert_not_called()
+
+    async def test_native_history_is_opt_in_per_selected_list_and_expires_without_new_snapshot(self):
+        await self.start_history(lists={FIRST: [], SECOND: [self.item]})
+        older = self.history_row("8" * 64, completed_ms=self.counter - app.HISTORY_DAYS_MS + 60_000)
+        newer = self.history_row("9" * 64)
+        page = [older] + [self.history_row(f"{i:064x}", completed_ms=older["completed_ms"] - 1) for i in range(49)]
+        self.assertEqual((await self.post_history(page, last=False))[0], 200)
+        first = PilotTodo(self.bridge, FIRST, "First")
+        second = PilotTodo(self.bridge, SECOND, "Second")
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = True
+        first._refresh()
+        self.assertEqual(first._attr_todo_items, [])  # An incomplete history scan is not exposed.
+        self.assertEqual((await self.post_history([newer], offset=50))[0], 200)
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = False
+        first._refresh()
+        self.assertEqual(first._attr_todo_items, [])
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = True
+        first._refresh()
+        self.assertEqual(len(first._attr_todo_items), 51)
+        self.assertEqual([item.uid for item in first._attr_todo_items[:2]], [newer["uid"], older["uid"]])
+        completed = first._attr_todo_items[0]
+        self.assertEqual(completed.status, Status.COMPLETED)
+        self.assertEqual(completed.completed, datetime.fromtimestamp(newer["completed_ms"] / 1000, timezone.utc))
+        self.assertIsNone(completed.due)
+        self.assertFalse(first._attr_supported_features & Feature.DELETE_TODO_ITEM)
+        self.assertEqual([item.status for item in second._attr_todo_items], [Status.NEEDS_ACTION])
+        self.assertEqual(second._attr_supported_features, 0)
+        with patch.object(app, "now_ms", return_value=self.counter + 61_000), patch.object(app, "async_dispatcher_send") as dispatch:
+            self.bridge.refresh_availability()
+            dispatch.assert_called_once_with(self.hass, app.SIGNAL)
+            first._refresh()
+        self.assertEqual([item.uid for item in first._attr_todo_items], [newer["uid"]])
+        self.bridge.items_at = None
+        first._refresh()
+        self.assertEqual(first._attr_todo_items, [])
+
+    async def test_native_history_reopen_without_sidebar_and_requires_ack_and_fresh_active_item(self):
+        await self.start_history(lists={FIRST: [], SECOND: []})
+        self.entry.options[app.OPT_SHOW_EDITOR] = False
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = True
+        await self.post_history([self.history_row()])
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        # HA merges a partial todo.update_item into the existing item, preserving completed.
+        reopened = replace(entity._attr_todo_items[0], status=Status.NEEDS_ACTION)
+        request = asyncio.create_task(entity.async_update_todo_item(reopened))
+        await asyncio.sleep(0)
+        _, reply = await self.sync(history_v1=True, lists={FIRST: [], SECOND: []})
+        command = reply["reopen_command"]
+        self.assertIsNone(reply["command"])
+        self.assertEqual(command["uid"], UID)
+        await self.catalog_only(history_v1=True, policy="test-policy", ack={"id": command["id"], "saved": True})
+        self.assertFalse(request.done())
+        await self.sync(history_v1=True, ack={"id": command["id"], "saved": True})
+        await request
+        entity._refresh()
+        self.assertEqual([(item.uid, item.status) for item in entity._attr_todo_items], [(UID, Status.NEEDS_ACTION)])
+
+    async def test_native_history_refuses_edits_stale_recurring_and_read_only_reopen(self):
+        await self.start_history(lists={FIRST: [], SECOND: []})
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = True
+        row = self.history_row()
+        await self.post_history([row])
+        await self.post_history([row], slot=SECOND)
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        reopened = replace(entity._attr_todo_items[0], status=Status.NEEDS_ACTION)
+        for updates in ({"summary": "Rename"}, {"due": date.today()}, {"completed": None}, {"description": "Note"}):
+            with self.subTest(updates=updates), self.assertRaises(HAError):
+                await entity.async_update_todo_item(replace(reopened, **updates))
+        with self.assertRaises(HAError):
+            await PilotTodo(self.bridge, SECOND, "Read only").async_update_todo_item(reopened)
+        await self.post_history([{**row, "recurring": True}])
+        with self.assertRaises(HAError):
+            await entity.async_update_todo_item(reopened)
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_native_history_revoking_its_own_switch_cancels_unsent_command(self):
+        await self.start_history(lists={FIRST: [], SECOND: []})
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = True
+        await self.post_history([self.history_row()])
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        reopened = replace(entity._attr_todo_items[0], status=Status.NEEDS_ACTION)
+        request = asyncio.create_task(entity.async_update_todo_item(reopened))
+        await asyncio.sleep(0)
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = False  # Sidebar remains on.
+        _, reply = await self.sync(history_v1=True, lists={FIRST: [], SECOND: []})
+        self.assertIsNone(reply["reopen_command"])
+        with self.assertRaises(HAError):
+            await request
+        with self.assertRaises(HAError):
+            await entity.async_update_todo_item(reopened)
 
     async def test_history_websocket_only_for_admin_and_enabled_selected_entities(self):
         await self.start_history(lists={FIRST: [], SECOND: []})

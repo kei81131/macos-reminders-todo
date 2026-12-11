@@ -328,6 +328,19 @@ test("completed history is collapsed, list-specific, and uses completion time wi
   assert.equal(await history.count(), 0);
 });
 
+test("native completed rows stay out of the sidebar active section", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  await page.evaluate(() => {
+    rows['todo.source'].push({uid:'done-1', summary:'Already complete', status:'completed'});
+    historyRows['todo.source'] = [{uid:'done-1', title:'Already complete', completed_ms:Date.now()}];
+    pushItems('todo.source');
+  });
+  assert.equal(await page.locator('.reminder').count(), 1);
+  assert.equal(await page.locator('.reminder').filter({hasText:'Already complete'}).count(), 0);
+  await page.locator('#history summary').click();
+  await page.locator('.history-row').filter({hasText:'Already complete'}).waitFor();
+});
+
 test("reopen waits for confirmation, reports failure, and restores the active row on success", async (t) => {
   const page = await setup(t, "Asia/Hong_Kong", false, false);
   await page.evaluate(() => {

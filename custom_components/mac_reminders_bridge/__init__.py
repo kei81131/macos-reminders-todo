@@ -34,6 +34,7 @@ MAX_ALARMS = 250
 MOVE_SERVICE = "move_reminder"
 EDITOR_PANEL = "icloud-reminders"
 OPT_SHOW_EDITOR = "show_editor"
+OPT_SHOW_NATIVE_HISTORY = "show_native_history"
 EDITOR_URL = f"/api/{DOMAIN}/editor.js"
 
 
@@ -97,6 +98,10 @@ class Bridge:
     def policy(self):
         return self.entry.options.get("policy", "unselected")
 
+    @property
+    def show_native_history(self):
+        return self.entry.options.get(OPT_SHOW_NATIVE_HISTORY) is True
+
     @callback
     def refresh_availability(self, _=None):
         clock = time.monotonic()
@@ -111,9 +116,17 @@ class Bridge:
         for slot, (_, _, started) in tuple(self.history_pages.items()):
             if clock - started > HISTORY_TTL:
                 self.history_pages.pop(slot)
-        if expired:
+        # Entity subscribers cache the projected history. Notify them when an
+        # item crosses the rolling cutoff even if the Mac sends no changed rows.
+        history_changed = bool(expired)
+        cutoff = now_ms() - HISTORY_DAYS_MS
+        for slot, (rows, more, received) in self.history.items():
+            if rows and rows[-1]["completed_ms"] < cutoff:
+                self.history[slot] = ([r for r in rows if r["completed_ms"] >= cutoff], more, received)
+                history_changed = True
+        if history_changed:
             self.history_revision += 1
-        if expired or old != (self.online, self.items_at):
+        if history_changed or old != (self.online, self.items_at):
             async_dispatcher_send(self.hass, SIGNAL)
 
     def history_view(self, slot):
@@ -170,8 +183,8 @@ class Bridge:
     async def complete(self, slot, uid):
         await self._write(slot, uid)
 
-    async def reopen(self, slot, uid, rev):
-        await self._write(slot, uid, reopen_rev=rev)
+    async def reopen(self, slot, uid, rev, *, from_native=False):
+        await self._write(slot, uid, reopen_rev=rev, from_native=from_native)
 
     async def edit(self, slot, uid, changes):
         await self._write(slot, uid, changes)
@@ -191,7 +204,7 @@ class Bridge:
             raise ServiceValidationError("The destination list is already at the bridge's 100-item limit.")
         await self._write(source, matches[0], destination=destination)
 
-    def _write_allowed(self, operation, slot, destination):
+    def _write_allowed(self, operation, slot, destination, *, from_native=False):
         if operation == "move":
             return (self.move_v1 and slot != destination and slot in self.movable and destination in self.movable
                     and slot in self.selection and destination in self.selection
@@ -201,7 +214,8 @@ class Bridge:
         if operation == "reopen":
             return (slot in self.writable and slot in self.selection and slot in self.lists
                     and self.history_scope == (self.sid, self.policy)
-                    and self.entry.options.get(OPT_SHOW_EDITOR) is True)
+                    and (self.show_native_history if from_native
+                         else self.entry.options.get(OPT_SHOW_EDITOR) is True))
         return slot in self.writable
 
     def _reopen_candidate(self, slot, uid):
@@ -209,10 +223,10 @@ class Bridge:
             return None
         return next((row for row in self.history_view(slot)["items"] if row["uid"] == uid), None)
 
-    async def _write(self, slot, uid, changes=None, *, destination=None, reopen_rev=None):
+    async def _write(self, slot, uid, changes=None, *, destination=None, reopen_rev=None, from_native=False):
         operation = ("reopen" if reopen_rev is not None else "move" if destination is not None
                      else "edit" if changes is not None else "complete")
-        allowed = self._write_allowed(operation, slot, destination)
+        allowed = self._write_allowed(operation, slot, destination, from_native=from_native)
         self.refresh_availability()
         if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
             or not allowed):
@@ -238,7 +252,7 @@ class Bridge:
         elif operation == "reopen":
             cmd["completed_ms"] = item["completed_ms"]
         pending = self.pending = {"command": cmd, "operation": operation, "future": future, "sent": False,
-                                  "sid": self.sid, "policy": self.policy, "before": item}
+                                  "sid": self.sid, "policy": self.policy, "before": item, "from_native": from_native}
         try:
             if not await asyncio.wait_for(future, timeout=COMMAND_MS / 1_000 + 3):
                 raise HomeAssistantError(f"Mac did not confirm the {operation} (item changed, unsupported alarm, or save failed). Check Apple Reminders before retrying.")
@@ -357,7 +371,7 @@ class Bridge:
             current = self.lists.get(slot, {}).get(cmd["uid"])
             operation = pending["operation"]
             destination = cmd.get("destination")
-            allowed = self._write_allowed(operation, slot, destination)
+            allowed = self._write_allowed(operation, slot, destination, from_native=pending["from_native"])
             if not future.done():
                 if (pending["sid"] != self.sid or pending["policy"] != self.policy or not allowed
                     or (pending["sent"] and pending["history_scope"] != self.history_scope)):
@@ -476,6 +490,7 @@ async def async_setup(hass, _config):
 async def _async_setup_editor_options(hass, entry):
     """Apply UI visibility live; changes to list policy still reload the entry."""
     loaded_policy = entry.options.get("policy")
+    show_native_history = entry.options.get(OPT_SHOW_NATIVE_HISTORY) is True
     registered = False
     unloaded = False
     reload_requested = False
@@ -500,13 +515,17 @@ async def _async_setup_editor_options(hass, entry):
             remove_panel()
 
     async def options_updated(hass, updated_entry):
-        nonlocal reload_requested
+        nonlocal reload_requested, show_native_history
         if unloaded or reload_requested:
             return
         if updated_entry.options.get("policy") != loaded_policy:
             reload_requested = True
             hass.config_entries.async_schedule_reload(updated_entry.entry_id)
         else:
+            show_history = updated_entry.options.get(OPT_SHOW_NATIVE_HISTORY) is True
+            if show_history != show_native_history:
+                show_native_history = show_history
+                async_dispatcher_send(hass, SIGNAL)
             await apply_visibility()
 
     @callback

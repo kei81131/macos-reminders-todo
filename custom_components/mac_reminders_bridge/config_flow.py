@@ -11,7 +11,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
-from . import DOMAIN, OPT_SHOW_EDITOR
+from . import DOMAIN, OPT_SHOW_EDITOR, OPT_SHOW_NATIVE_HISTORY
 from .protocol import MAX_LISTS
 
 
@@ -64,7 +64,7 @@ class BridgeOptions(config_entries.OptionsFlow):
     _token = None
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["pair", "lists", "sidebar"])
+        return self.async_show_menu(step_id="init", menu_options=["pair", "lists", "sidebar", "native_history"])
 
     async def async_step_sidebar(self, user_input=None):
         options = self.config_entry.options
@@ -72,6 +72,14 @@ class BridgeOptions(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data={**options, OPT_SHOW_EDITOR: user_input[OPT_SHOW_EDITOR]})
         return self.async_show_form(step_id="sidebar", data_schema=vol.Schema({
             vol.Required(OPT_SHOW_EDITOR, default=options.get(OPT_SHOW_EDITOR) is True): selector.BooleanSelector(),
+        }))
+
+    async def async_step_native_history(self, user_input=None):
+        options = self.config_entry.options
+        if user_input is not None:
+            return self.async_create_entry(title="", data={**options, OPT_SHOW_NATIVE_HISTORY: user_input[OPT_SHOW_NATIVE_HISTORY]})
+        return self.async_show_form(step_id="native_history", data_schema=vol.Schema({
+            vol.Required(OPT_SHOW_NATIVE_HISTORY, default=options.get(OPT_SHOW_NATIVE_HISTORY) is True): selector.BooleanSelector(),
         }))
 
     async def async_step_pair(self, user_input=None):
