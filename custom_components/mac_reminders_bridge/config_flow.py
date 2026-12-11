@@ -11,7 +11,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
-from . import DOMAIN
+from . import DOMAIN, OPT_SHOW_EDITOR
 from .protocol import MAX_LISTS
 
 
@@ -60,11 +60,19 @@ class BridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }), errors=errors)
 
 
-class BridgeOptions(config_entries.OptionsFlowWithReload):
+class BridgeOptions(config_entries.OptionsFlow):
     _token = None
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["pair", "lists"])
+        return self.async_show_menu(step_id="init", menu_options=["pair", "lists", "sidebar"])
+
+    async def async_step_sidebar(self, user_input=None):
+        options = self.config_entry.options
+        if user_input is not None:
+            return self.async_create_entry(title="", data={**options, OPT_SHOW_EDITOR: user_input[OPT_SHOW_EDITOR]})
+        return self.async_show_form(step_id="sidebar", data_schema=vol.Schema({
+            vol.Required(OPT_SHOW_EDITOR, default=options.get(OPT_SHOW_EDITOR) is True): selector.BooleanSelector(),
+        }))
 
     async def async_step_pair(self, user_input=None):
         bridge = self.config_entry.runtime_data
@@ -92,7 +100,7 @@ class BridgeOptions(config_entries.OptionsFlowWithReload):
             if not (write | edit | move) <= selected or not selected <= names.keys() or len(selected) > MAX_LISTS:
                 errors["base"] = "invalid_selection"
             else:
-                return self.async_create_entry(title="", data={"names": {k: names[k] for k in sorted(selected)},
+                return self.async_create_entry(title="", data={**entry.options, "names": {k: names[k] for k in sorted(selected)},
                     "write": sorted(write), "edit": sorted(edit), "move": sorted(move), "policy": uuid.uuid4().hex})
         multi = selector.SelectSelector(selector.SelectSelectorConfig(options=options, multiple=True, mode=selector.SelectSelectorMode.DROPDOWN))
         return self.async_show_form(step_id="lists", data_schema=vol.Schema({

@@ -8,7 +8,7 @@ from enum import IntFlag, StrEnum
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 def module(name, **attrs):
@@ -56,10 +56,16 @@ class Content:
             yield self.body[i:i + size]
 
 
+class StubConfigFlow:
+    def __init_subclass__(cls, domain=None, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+
+module("voluptuous", Schema=lambda s: s, Required=lambda key, default=None: (key, repr(default)))
 module("probatio", Schema=lambda s: s, Required=lambda s: s, All=lambda *a: a, Length=lambda **a: a)
 module("aiohttp", web=SimpleNamespace(Response=Response))
-module("homeassistant")
-module("homeassistant.components", webhook=object(), panel_custom=SimpleNamespace(async_register_panel=AsyncMock()))
+module("homeassistant", config_entries=SimpleNamespace(ConfigFlow=StubConfigFlow, OptionsFlow=object))
+module("homeassistant.components", webhook=object(), frontend=SimpleNamespace(async_remove_panel=Mock()), panel_custom=SimpleNamespace(async_register_panel=AsyncMock()))
 module("homeassistant.components.http", StaticPathConfig=lambda url, path, **kwargs: (url, path, kwargs))
 module("homeassistant.components.todo", TodoItem=Item, TodoItemStatus=Status, TodoListEntity=object, TodoListEntityFeature=Feature)
 module("homeassistant.config_entries", ConfigEntryState=SimpleNamespace(LOADED=object()))
@@ -67,7 +73,10 @@ module("homeassistant.const", Platform=SimpleNamespace(TODO="todo"))
 module("homeassistant.core", callback=lambda f: f)
 module("homeassistant.exceptions", HomeAssistantError=HAError, ServiceValidationError=HAError)
 module("homeassistant.helpers", entity_registry=SimpleNamespace(),
-       config_validation=SimpleNamespace(strict_entity_id=str))
+       config_validation=SimpleNamespace(strict_entity_id=str),
+       selector=SimpleNamespace(BooleanSelector=lambda: bool, SelectSelector=lambda config: config,
+                                SelectSelectorConfig=lambda **kwargs: kwargs, SelectSelectorMode=SimpleNamespace(DROPDOWN="dropdown")))
+module("homeassistant.helpers.network", NoURLAvailableError=HAError, get_url=lambda *_a, **_kw: "")
 module("homeassistant.helpers.service", async_register_admin_service=lambda *a: None)
 module("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a: None, async_dispatcher_connect=lambda *a: None)
 module("homeassistant.helpers.event", async_track_time_interval=lambda *a: None)
@@ -75,6 +84,7 @@ module("homeassistant.helpers.event", async_track_time_interval=lambda *a: None)
 from custom_components import mac_reminders_bridge as app
 from custom_components.mac_reminders_bridge.protocol import derive_key, seal, unseal, parse_due, editable_due, same_due
 from custom_components.mac_reminders_bridge.todo import PilotTodo
+from custom_components.mac_reminders_bridge.config_flow import BridgeOptions
 
 TOKEN = "7" * 64
 CLIENT = "a" * 32
@@ -489,8 +499,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(config[0], app.EDITOR_URL)
             self.assertTrue(config[1].endswith("editor.js"))
             self.assertFalse(config[2]["cache_headers"])
-            app.panel_custom.async_register_panel.assert_awaited_once()
-            self.assertTrue(app.panel_custom.async_register_panel.call_args.kwargs["require_admin"])
+            app.panel_custom.async_register_panel.assert_not_awaited()
             self.assertEqual(register.call_args.args[1:3], (app.DOMAIN, "move_reminder"))
             action = register.call_args.args[3]
             call = SimpleNamespace(data={"source": "todo.from", "destination": "todo.to", "item": UID})
@@ -507,6 +516,82 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.bridge, "move") as move:
                 await action(call)
                 move.assert_awaited_once_with(FIRST, SECOND, UID)
+
+    async def test_sidebar_option_is_off_and_can_be_set_without_an_online_mac(self):
+        self.setup_ready()  # offline; list settings and policy already exist
+        self.entry.runtime_data = self.bridge
+        self.entry.options["future_key"] = "preserve this"
+        flow = BridgeOptions()
+        flow.config_entry = self.entry
+        flow.async_show_menu = lambda **kw: kw
+        flow.async_show_form = lambda **kw: kw
+        flow.async_create_entry = lambda **kw: kw["data"]
+        self.assertIn("sidebar", (await flow.async_step_init())["menu_options"])
+        form = await flow.async_step_sidebar()
+        self.assertEqual(form["data_schema"], {(app.OPT_SHOW_EDITOR, "False"): bool})
+        before = deepcopy(self.entry.options)
+        self.entry.options = await flow.async_step_sidebar({app.OPT_SHOW_EDITOR: True})
+        self.assertEqual(self.entry.options, {**before, app.OPT_SHOW_EDITOR: True})
+        self.assertIn((app.OPT_SHOW_EDITOR, "True"), (await flow.async_step_sidebar())["data_schema"])
+        self.assertFalse((await flow.async_step_sidebar({app.OPT_SHOW_EDITOR: False}))[app.OPT_SHOW_EDITOR])
+
+        await self.sync(move_v1=True)
+        updated = await flow.async_step_lists({"selected": [FIRST, SECOND], "write": [FIRST], "edit": [], "move": []})
+        self.assertIs(updated[app.OPT_SHOW_EDITOR], True)
+        self.assertEqual(updated["future_key"], before["future_key"])
+        self.assertNotEqual(updated["policy"], before["policy"])
+
+    async def test_sidebar_lifecycle_is_admin_only_and_does_not_reload_sync(self):
+        self.setup_ready()
+        await self.sync()
+        self.entry.runtime_data = self.bridge
+        self.entry.entry_id = "bridge"
+        callbacks, listeners = [], []
+        self.entry.async_on_unload = callbacks.append
+        def add_listener(listener):
+            listeners.append(listener)
+            return lambda: listeners.remove(listener)
+        self.entry.add_update_listener = add_listener
+        self.hass.config_entries.async_schedule_reload = Mock()
+        panel = app.panel_custom.async_register_panel
+        remove = app.frontend.async_remove_panel
+        panel.reset_mock()
+        remove.reset_mock()
+        await app._async_setup_editor_options(self.hass, self.entry)
+        listener, = listeners
+        panel.assert_not_awaited()  # existing entries without a preference also default to off
+        self.entry.options[app.OPT_SHOW_EDITOR] = True
+        await listener(self.hass, self.entry)
+        await listener(self.hass, self.entry)  # unrelated entry update, e.g. pairing
+        panel.assert_awaited_once()
+        self.assertTrue(panel.call_args.kwargs["require_admin"])
+        self.assertEqual(panel.call_args.args[1], app.EDITOR_PANEL)
+        self.entry.options[app.OPT_SHOW_EDITOR] = False
+        await listener(self.hass, self.entry)
+        remove.assert_called_once_with(self.hass, app.EDITOR_PANEL)
+        self.hass.config_entries.async_schedule_reload.assert_not_called()
+        self.assertIs(self.entry.runtime_data, self.bridge)
+        self.assertIn(UID, self.bridge.lists[FIRST])
+        self.assertEqual(self.bridge.policy, "test-policy")
+
+        self.entry.options[app.OPT_SHOW_EDITOR] = True
+        await listener(self.hass, self.entry)
+        self.entry.options["policy"] = "new-policy"
+        await listener(self.hass, self.entry)
+        await listener(self.hass, self.entry)
+        self.hass.config_entries.async_schedule_reload.assert_called_once_with("bridge")
+        while callbacks:
+            callbacks.pop()()
+        self.assertFalse(listeners)
+        self.assertEqual(remove.call_count, 2)
+        await listener(self.hass, self.entry)  # ignore an update scheduled just before unload
+        self.assertEqual(panel.await_count, 2)
+
+        await app._async_setup_editor_options(self.hass, self.entry)  # honor saved on after reload/restart
+        self.assertEqual(panel.await_count, 3)
+        while callbacks:
+            callbacks.pop()()
+        self.assertEqual(remove.call_count, 3)
 
     async def test_editor_reports_move_opt_in_and_updates_when_mac_capability_changes(self):
         await self.prepare_move()

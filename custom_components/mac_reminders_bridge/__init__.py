@@ -11,7 +11,7 @@ from aiohttp import web
 from cryptography.exceptions import InvalidTag
 import probatio
 
-from homeassistant.components import panel_custom, webhook
+from homeassistant.components import frontend, panel_custom, webhook
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
@@ -31,6 +31,8 @@ EVENT = "mac_reminders_bridge_test"
 PLATFORMS = [Platform.TODO]
 MAX_ALARMS = 250
 MOVE_SERVICE = "move_reminder"
+EDITOR_PANEL = "icloud-reminders"
+OPT_SHOW_EDITOR = "show_editor"
 EDITOR_URL = f"/api/{DOMAIN}/editor.js"
 
 
@@ -274,16 +276,11 @@ class Bridge:
 
 
 async def async_setup(hass, _config):
-    """Expose the separate admin editor and its move action."""
+    """Register the editor module and move action, but do not show a panel yet."""
     # Serve only the editor module, never the integration directory or user data.
     await hass.http.async_register_static_paths([
         StaticPathConfig(EDITOR_URL, str(Path(__file__).with_name("editor.js")), cache_headers=False),
     ])
-    await panel_custom.async_register_panel(
-        hass, "icloud-reminders", "mac-reminders-editor", sidebar_title="iCloud Reminders",
-        sidebar_icon="mdi:clipboard-edit-outline", module_url=f"{EDITOR_URL}?v=2", require_admin=True,
-    )
-
     async def move_reminder(call):
         registry = er.async_get(hass)
         source = registry.async_get(call.data["source"])
@@ -309,6 +306,53 @@ async def async_setup(hass, _config):
     return True
 
 
+async def _async_setup_editor_options(hass, entry):
+    """Apply UI visibility live; changes to list policy still reload the entry."""
+    loaded_policy = entry.options.get("policy")
+    registered = False
+    unloaded = False
+    reload_requested = False
+
+    @callback
+    def remove_panel():
+        nonlocal registered
+        if registered:
+            frontend.async_remove_panel(hass, EDITOR_PANEL)
+            registered = False
+
+    async def apply_visibility():
+        nonlocal registered
+        if entry.options.get(OPT_SHOW_EDITOR) is True:
+            if not registered:
+                await panel_custom.async_register_panel(
+                    hass, EDITOR_PANEL, "mac-reminders-editor", sidebar_title="iCloud Reminders",
+                    sidebar_icon="mdi:clipboard-edit-outline", module_url=f"{EDITOR_URL}?v=2", require_admin=True,
+                )
+                registered = True
+        else:
+            remove_panel()
+
+    async def options_updated(hass, updated_entry):
+        nonlocal reload_requested
+        if unloaded or reload_requested:
+            return
+        if updated_entry.options.get("policy") != loaded_policy:
+            reload_requested = True
+            hass.config_entries.async_schedule_reload(updated_entry.entry_id)
+        else:
+            await apply_visibility()
+
+    @callback
+    def stop():
+        nonlocal unloaded
+        unloaded = True
+        remove_panel()
+
+    entry.async_on_unload(stop)
+    entry.async_on_unload(entry.add_update_listener(options_updated))
+    await apply_visibility()
+
+
 async def async_setup_entry(hass, entry):
     bridge = Bridge(hass, entry)
     wh_id = entry.data["webhook_id"]
@@ -322,6 +366,7 @@ async def async_setup_entry(hass, entry):
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
         if entity.platform == DOMAIN and entity.domain == "todo" and entity.unique_id not in bridge.selection:
             registry.async_remove(entity.entity_id)
+    await _async_setup_editor_options(hass, entry)
     return True
 
 
