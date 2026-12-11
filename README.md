@@ -60,6 +60,12 @@
 - 需要同步更新 **HA 整合及 Mac Bridge**，唔使重新配對。舊版互通保留普通提醒同步；每日重複完成唔會退回舊指令。先喺 Mac 跑 `/bin/bash Install-Bridge.sh --self-test` 再升級。
 - **驗收**：只用獨立、非共享嘅 `HA repeat test` 清單。建立一項新嘅每日提醒，時間設喺當日稍後；同步後喺 HA 勾完成一次。核對 HA 有一項翌日同一時間嘅未完成提醒，Mac／iPhone 有今次完成同下一次未完成，鬧鐘同每日規則不變。如已開啟 HA 完成紀錄，另外核對今次紀錄及重複項目嘅取消完成護欄。逾時或未確認時，先睇 Apple 提醒事項，**唔好再次勾選**。
 
+### 獨立驗證：今日提早完成聽日嗰次（測試分支，未開放喺 HA）
+
+1. 喺 Apple 提醒事項開一張新嘅、唔共享、**未選入 HA** 嘅 iCloud 清單，名叫 `HA early repeat test`。只新增一項 `HA early repeat probe`，到期設為**測試當日嘅聽日**（例如下午 2:00），重複揀每日、無結束日期，唔加地點或額外鬧鐘。唔好用之前嘅測試清單或提醒。
+2. 喺 Mac 下載測試分支嘅 `tools/Test-MacRemindersRepeat.sh`，跑 `/bin/bash "$HOME/Downloads/Test-MacRemindersRepeat.sh" --check-early`。見到 `MODE: early completion` 同 `READY` 先繼續；呢步唔會完成提醒。
+3. 跑同一腳本嘅 `--complete-early`，輸入 `COMPLETE TOMORROW`。腳本只完成嗰一項，由 Apple 產生下一次；唔會主動改期、複製或刪除，亦唔會將資料傳去 HA。睇 `AFTER`、`UID_PATTERN` 同 `COMPLETED_COPY`，再喺 iPhone 確認聽日嗰次已完成，後日同一時間仍未完成，重複同鬧鐘保持不變。即使報 `CHECK_MANUALLY`，都唔好再跑寫入測試，先檢查 Apple 提醒事項。
+
 ## 跨清單移動（0.4.0）
 
 1. 喺整合設定 **Select iCloud lists**，揀 `Mac test` 同 `Mac move test` 再提交，兩張清單就有移動權限。留意提交同時授權所有已選清單嘅其他寫回操作。等兩張清單重新同步；如果原本開住嘅 To-do 頁冇自動更新，刷新嗰頁一次。
