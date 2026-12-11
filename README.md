@@ -1,8 +1,8 @@
 # Mac iCloud Reminders Bridge for Home Assistant
 
-用 Siri 或 iPhone 新增原生「提醒事項」，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；可以逐張清單授權喺 HA 勾完成，亦可以另外授權喺 HA 原生「Edit item」改標題、日期及時間，再寫回 iPhone。由 0.4.0 起，可以另行授權將現有提醒直接移去另一張 iCloud 清單。0.5.0 加入 **iCloud Reminders** 側欄編輯器，唔使經開發人員工具先搬到。
+用 Siri 或 iPhone 新增原生「提醒事項」，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；可以逐張清單授權喺 HA 勾完成，亦可以另外授權喺 HA 原生「Edit item」改標題、日期及時間，再寫回 iPhone。由 0.4.0 起，可以另行授權將現有提醒直接移去另一張 iCloud 清單。**iCloud Reminders** 側欄可以瀏覽清單、勾完成同編輯提醒，唔使經開發人員工具先搬到。
 
-**測試版**：Marketplace 安裝最低要求係 HA Core `2026.11.3`，Mac 端設計目標係 macOS Monterey `12.7.2`。0.4.0 嘅 HA 移動動作已於 macOS 12.7.2 環境驗收；0.5.0 編輯器已通過模擬 HA 嘅離線瀏覽器測試，待實機驗收。建議先用 `Mac test` 清單試，唔好即刻轉走正式通知。
+**測試版**：Marketplace 安裝最低要求係 HA Core `2026.11.3`，Mac 端設計目標係 macOS Monterey `12.7.2`。0.4.0 嘅 HA 移動動作已於 macOS 12.7.2 環境驗收；新版側欄已做模擬 HA 嘅離線瀏覽器測試，待實機驗收。建議先用 `Mac test` 清單試，唔好即刻轉走正式通知。
 
 ## 快速安裝：Home Assistant Marketplace
 
@@ -26,7 +26,7 @@
 
 喺 GitHub repo 揀 **Code → Download ZIP**，解壓後將 `custom_components/mac_reminders_bridge/` 整個資料夾複製入 HA 嘅 `/config/custom_components/`，然後重啟 HA Core。Marketplace 同手動安裝揀一種就得。
 
-## 已安裝舊版：保留配對升級至 0.5.0
+## 已安裝舊版：保留配對升級至 0.5.1
 
 **如果 0.4.0 嘅 HA 移動動作已經用到，只需更新 HA 同重啟 HA Core；Mac 程式唔使再升級。** Mac 仲係 0.3.x 或更舊先需要跟下面第 2 步。
 
@@ -57,7 +57,13 @@
 
 動作直接更改原有提醒所屬清單，唔會複製或刪除提醒。只支援未完成、非重複嘅提醒，以及零個或一個非地點鬧鐘；兩個清單都要係同一個已配對 Mac 上可寫入嘅 iCloud 清單，目標未滿 100 項。成功表示 HA 已收到 Mac 嘅確認及兩張清單嘅快照，唔代表 iPhone 已經完成同步。移動後 UID 有可能改變，唔好重用舊 UID。毋須改 Node-RED flow。
 
-## 由編輯視窗移動（0.5.0）
+## HA 側欄：清單、完成同編輯（0.5.1）
+
+- 以 HA 管理員登入，喺側欄開 **iCloud Reminders**。左邊列出整合設定已揀同步嘅 iCloud 清單同未完成數量；揀一張，右邊顯示內容。手機畫面會將清單放喺內容上面。
+- 提醒名稱下面顯示到期日期／時間；過期用紅色，冇到期日期就唔顯示。時間沿用瀏覽器時區，只得日期嘅提醒唔會顯示午夜時間。
+- 點名稱開啟編輯；點左邊圓圈就標記完成。只有獲授權勾完成嘅清單先可以用圓圈。等 Mac 確認同步後，已完成提醒會離開未完成清單；如要取消完成，請返 Apple 提醒事項操作。遇到逾時，先核對 Apple 提醒事項，唔好即刻重試。
+
+### 由編輯視窗移動
 
 1. 以 HA 管理員登入，喺側欄打開 **iCloud Reminders**。更新後如未見到，等 HA Core 重啟完成，再刷新 HA 頁面一次。唔使加儀表板資源或改 YAML。
 2. 揀提醒目前所在嘅測試清單，點一下 `HA move probe` 開啟 **編輯提醒事項**。

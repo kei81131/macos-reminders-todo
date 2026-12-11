@@ -514,6 +514,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             entity = PilotTodo(self.bridge, slot, "Test")
             self.assertEqual(entity._attr_extra_state_attributes, {
                 "mac_reminders_bridge": True, "mac_reminders_move": enabled,
+                "mac_reminders_complete": slot == FIRST,
             })
         with patch.object(app, "async_dispatcher_send") as dispatch:
             await self.sync(move_v1=False)  # same data, old Mac capabilities

@@ -281,7 +281,7 @@ async def async_setup(hass, _config):
     ])
     await panel_custom.async_register_panel(
         hass, "icloud-reminders", "mac-reminders-editor", sidebar_title="iCloud Reminders",
-        sidebar_icon="mdi:clipboard-edit-outline", module_url=f"{EDITOR_URL}?v=1", require_admin=True,
+        sidebar_icon="mdi:clipboard-edit-outline", module_url=f"{EDITOR_URL}?v=2", require_admin=True,
     )
 
     async def move_reminder(call):

@@ -16,23 +16,28 @@ import * as editor from '/editor.js';
 window.editor = editor;
 window.calls = [];
 window.subscribers = new Map();
-const list = (entity_id, friendly_name, mac_reminders_move = true, state = '1', features = 52) => ({
-  entity_id, state, attributes: { mac_reminders_bridge: true, mac_reminders_move, friendly_name, supported_features: features },
+const list = (entity_id, friendly_name, mac_reminders_move = true, state = '1', features = 52, mac_reminders_complete = true) => ({
+  entity_id, state, attributes: { mac_reminders_bridge: true, mac_reminders_move, mac_reminders_complete, friendly_name, supported_features: features },
 });
 window.states = {
-  'todo.source': list('todo.source', 'Mac test'),
-  'todo.destination': list('todo.destination', 'Mac move test'),
-  'todo.readonly': list('todo.readonly', 'Read only', false, '1', 0),
+  'todo.source': list('todo.source', 'iCloud - Mac test'),
+  'todo.destination': list('todo.destination', 'iCloud - Mac move test', true, '0'),
+  'todo.readonly': list('todo.readonly', 'Read only', false, '0', 0, false),
   'todo.offline': list('todo.offline', 'Offline', true, 'unavailable'),
   'todo.external': { entity_id: 'todo.external', state: '1', attributes: { friendly_name: 'Other integration', mac_reminders_move: true } },
 };
 window.rows = { 'todo.source': [${JSON.stringify({ uid: "old-uid", summary: title, due: "2027-03-02T04:30:00Z", status: "needs_action" })}], 'todo.destination': [] };
-const push = (id) => { for (const cb of subscribers.get(id) ?? []) cb({items: structuredClone(rows[id] ?? [])}); };
+window.pushItems = (id) => {
+  const items = rows[id] ?? [];
+  if (states[id].state !== 'unavailable') states[id].state = String(items.filter(row => row.status === 'needs_action').length);
+  for (const cb of subscribers.get(id) ?? []) cb({items: structuredClone(items)});
+  if (window.panel) panel.hass = {...hass};
+};
 window.hass = {
   states, connection: { async subscribeMessage(cb, data) {
     let callbacks = subscribers.get(data.entity_id);
     if (!callbacks) { callbacks = new Set(); subscribers.set(data.entity_id, callbacks); }
-    callbacks.add(cb); push(data.entity_id);
+    callbacks.add(cb); pushItems(data.entity_id);
     return () => callbacks.delete(cb);
   } },
   async callWS(data) {
@@ -45,11 +50,17 @@ window.hass = {
   },
   async callService(...args) {
     calls.push(args);
+    if (window.completeGate && args[2].status === 'completed') await window.completeGate;
     if (window.failure) throw new Error('Mac did not confirm. Check Apple Reminders.');
+    if (args[2].status === 'completed') {
+      const id = args[3].entity_id;
+      rows[id].find(row => row.uid === args[2].item).status = 'completed';
+      pushItems(id);
+    }
     if (args[1] === 'move_reminder') {
       const cmd = args[2]; const moved = rows[cmd.source].shift();
       rows[cmd.destination].push({...moved, uid: 'new-uid'});
-      push(cmd.source); push(cmd.destination);
+      pushItems(cmd.source); pushItems(cmd.destination);
     }
   },
 };
@@ -57,8 +68,8 @@ window.panel = document.querySelector('mac-reminders-editor');
 panel.hass = hass;
 </script>`;
 
-async function setup(t, timezoneId = "Asia/Hong_Kong", undated = false) {
-  const context = await browser.newContext({ timezoneId, viewport: { width: 390, height: 700 } });
+async function setup(t, timezoneId = "Asia/Hong_Kong", undated = false, open = true, width = 390) {
+  const context = await browser.newContext({ timezoneId, viewport: { width, height: 700 } });
   t.after(() => context.close());
   const page = await context.newPage();
   await page.route("**/*", (route) => {
@@ -69,25 +80,26 @@ async function setup(t, timezoneId = "Asia/Hong_Kong", undated = false) {
   });
   await page.goto("http://panel.test/");
   if (undated) await page.evaluate(() => { rows['todo.source'][0].due = null; });
-  await page.locator("#list").selectOption(source);
-  await page.getByRole("button", { name: /行街/ }).click();
+  await listButton(page, source).click();
+  if (open) await page.locator(".reminder").filter({ hasText: /行街/ }).click();
   return page;
 }
+const listButton = (page, id) => page.locator(`#list button[data-entity="${id}"]`);
 const getCalls = (page) => page.evaluate(() => window.calls);
 const waitForCalls = async (page) => page.waitForFunction(() => window.calls.length > 0);
 
 test("only authorized bridge lists; move calls existing action once, then shows destination", async (t) => {
   const page = await setup(t);
   assert.deepEqual(await page.locator("#destination option").evaluateAll((nodes) => nodes.map((n) => n.value)), ["", destination]);
-  assert.equal(await page.locator("#list option[value='todo.external']").count(), 0);
+  assert.equal(await listButton(page, "todo.external").count(), 0);
   assert.equal(await page.locator("#items img").count(), 0);
   await page.locator("#destination").selectOption(destination);
   assert.equal(await page.locator("#title").isDisabled(), true);
   await page.getByRole("button", { name: "儲存", exact: true }).click();
   await page.getByText("已移動提醒事項。", { exact: true }).waitFor();
   assert.deepEqual(await getCalls(page), [["mac_reminders_bridge", "move_reminder", { source, destination, item: "old-uid" }]]);
-  assert.equal(await page.locator("#list").inputValue(), destination);
-  assert.equal(await page.getByRole("button", { name: /行街/ }).count(), 1);
+  assert.equal(await listButton(page, destination).getAttribute("aria-current"), "true");
+  assert.equal(await page.locator(".reminder").filter({ hasText: /行街/ }).count(), 1);
 });
 
 test("combined edit and move is blocked, with no partial save", async (t) => {
@@ -146,7 +158,7 @@ test("action errors remain visible without resubmitting or removing source item"
   await page.getByRole("alert").waitFor();
   assert.match(await page.getByRole("alert").textContent(), /Mac did not confirm/);
   assert.equal((await getCalls(page)).length, 1);
-  assert.equal(await page.locator("#list").inputValue(), source);
+  assert.equal(await listButton(page, source).getAttribute("aria-current"), "true");
 });
 
 test("move-only permission allows saving a move without edit permission", async (t) => {
@@ -195,6 +207,83 @@ test("a real due change, including datetime to date-only, blocks stale moves", a
     assert.match(await page.getByRole("alert").textContent(), /已經變更/);
   }
   assert.deepEqual(await getCalls(page), []);
+});
+
+test("two-pane desktop lists show only synced entities; mobile stacks without horizontal overflow", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false, 1100);
+  assert.equal(await page.locator("#list button").count(), 4);
+  assert.equal(await listButton(page, source).locator(".list-label").textContent(), "Mac test");
+  assert.equal(await listButton(page, source).locator(".list-count").textContent(), "1");
+  assert.equal(await listButton(page, "todo.offline").locator(".list-count").textContent(), "—");
+  let left = await page.locator("nav").boundingBox();
+  let right = await page.locator(".detail").boundingBox();
+  assert.ok(left.x < right.x && left.y === right.y);
+  await listButton(page, destination).click();
+  assert.equal(await listButton(page, destination).getAttribute("aria-current"), "true");
+  assert.equal(await page.locator("#list-name").textContent(), "Mac move test");
+  assert.equal(await page.locator("#count").textContent(), "0");
+  await page.setViewportSize({width: 320, height: 700});
+  left = await page.locator("nav").boundingBox();
+  right = await page.locator(".detail").boundingBox();
+  assert.ok(left.y < right.y && left.width === right.width);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.deepEqual(await getCalls(page), []);
+});
+
+test("round completion writes only UID and status once; removes reminder after sync", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  const circle = page.locator(".complete");
+  await page.evaluate(() => { window.completeGate = new Promise(resolve => { window.releaseComplete = resolve; }); });
+  await circle.click();
+  await waitForCalls(page);
+  assert.equal(await circle.isDisabled(), true);
+  assert.equal(await circle.getAttribute("aria-busy"), "true");
+  assert.equal(await page.locator(".reminder").count(), 1);
+  assert.equal(await page.locator("dialog").isVisible(), false);
+  await page.evaluate(() => releaseComplete());
+  await page.getByText("已標記完成。", { exact: true }).waitFor();
+  assert.equal(await page.locator(".reminder").count(), 0);
+  assert.equal(await listButton(page, source).locator(".list-count").textContent(), "0");
+  assert.deepEqual(await getCalls(page), [["todo", "update_item", { item: "old-uid", status: "completed" }, { entity_id: source }]]);
+});
+
+test("edit-only or offline lists cannot complete; Mac failure leaves the reminder visible", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  const circle = page.locator(".complete");
+  const setState = (page, patch) => page.evaluate((patch) => {
+    const list = states['todo.source'];
+    Object.assign(list.attributes, patch.attributes);
+    if (patch.state) list.state = patch.state;
+    panel.hass = {...hass, states: {...states, 'todo.source': {...list}}};
+  }, patch);
+  await setState(page, { attributes: { mac_reminders_complete: false } });
+  assert.equal(await circle.isDisabled(), true);
+  await setState(page, { attributes: { mac_reminders_complete: true }, state: "unavailable" });
+  assert.equal(await circle.isDisabled(), true);
+  assert.deepEqual(await getCalls(page), []);
+  await setState(page, { state: "1" });
+  await page.evaluate(() => { window.failure = true; });
+  await circle.click();
+  await page.locator("#completion-error").waitFor();
+  assert.match(await page.locator("#completion-error").textContent(), /先喺 Apple 提醒事項核對/);
+  assert.equal(await page.locator(".reminder").count(), 1);
+  assert.equal((await getCalls(page)).length, 1);
+});
+
+test("due label appears below title; date-only is not overdue until next local day", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  const name = await page.locator(".reminder .title").boundingBox();
+  const due = await page.locator(".reminder small").boundingBox();
+  assert.ok(name.y < due.y);
+  const result = await page.evaluate(() => {
+    const now = new Date("2027-03-02T00:30:00+08:00");
+    return [null, "2027-03-02", "2027-03-01T16:00:00Z", "2027-02-28T15:00:00Z", "2027-03-14"].map((value) => editor.displayDue(value, now));
+  });
+  assert.deepEqual(result.map((label) => label?.overdue ?? null), [null, false, true, true, false]);
+  assert.equal(result[1].text, "今日");
+  assert.match(result[2].text, /^今日，12:00\s*am$/i);
+  assert.match(result[3].text, /^28\/0?2\/2027，11:00\s*pm$/i);
+  assert.match(result[4].text, /^14\/0?3\/2027$/);
 });
 
 test.after(() => browser.close());
