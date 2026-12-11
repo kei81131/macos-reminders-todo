@@ -65,7 +65,23 @@ module("voluptuous", Schema=lambda s: s, Required=lambda key, default=None: (key
 module("probatio", Schema=lambda s: s, Required=lambda s: s, All=lambda *a: a, Length=lambda **a: a)
 module("aiohttp", web=SimpleNamespace(Response=Response))
 module("homeassistant", config_entries=SimpleNamespace(ConfigFlow=StubConfigFlow, OptionsFlow=object))
-module("homeassistant.components", webhook=object(), frontend=SimpleNamespace(async_remove_panel=Mock()), panel_custom=SimpleNamespace(async_register_panel=AsyncMock()))
+def require_admin(fn):
+    def checked(hass, connection, msg):
+        if not getattr(connection.user, "is_admin", False):
+            raise HAError("admin required")
+        fn(hass, connection, msg)
+    return checked
+
+
+def schedule_response(fn):
+    def schedule(hass, connection, msg):
+        connection.response_task = asyncio.create_task(fn(hass, connection, msg))
+    return schedule
+
+
+websocket = SimpleNamespace(websocket_command=lambda _: lambda fn: fn, async_response=schedule_response,
+                            require_admin=require_admin, async_register_command=Mock())
+module("homeassistant.components", webhook=object(), websocket_api=websocket, frontend=SimpleNamespace(async_remove_panel=Mock()), panel_custom=SimpleNamespace(async_register_panel=AsyncMock()))
 module("homeassistant.components.http", StaticPathConfig=lambda url, path, **kwargs: (url, path, kwargs))
 module("homeassistant.components.todo", TodoItem=Item, TodoItemStatus=Status, TodoListEntity=object, TodoListEntityFeature=Feature)
 module("homeassistant.config_entries", ConfigEntryState=SimpleNamespace(LOADED=object()))
@@ -599,13 +615,178 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             entity = PilotTodo(self.bridge, slot, "Test")
             self.assertEqual(entity._attr_extra_state_attributes, {
                 "mac_reminders_bridge": True, "mac_reminders_move": enabled,
-                "mac_reminders_complete": slot == FIRST,
+                "mac_reminders_complete": slot == FIRST, "mac_reminders_history_revision": self.bridge.history_revision,
             })
         with patch.object(app, "async_dispatcher_send") as dispatch:
             await self.sync(move_v1=False)  # same data, old Mac capabilities
             dispatch.assert_called_once_with(self.hass, app.SIGNAL)
         entity = PilotTodo(self.bridge, FIRST, "Test")
         self.assertFalse(entity._attr_extra_state_attributes["mac_reminders_move"])
+
+    def history_row(self, uid=UID, **fields):
+        return {"uid": uid, "title": "完成嘅提醒", "rev": "e" * 64, "recurring": False,
+                "completed_ms": self.counter - 2000, **fields}
+
+    async def post_history(self, rows, *, slot=FIRST, offset=0, last=True, more=False, **headers):
+        return await self.post(self.message(policy="test-policy", history={"slot": slot, "scan": "1" * 32,
+                                    "offset": offset, "last": last, "more": more, "rows": rows}, **headers))
+
+    async def start_history(self, **attrs):
+        self.setup_ready()
+        self.entry.options[app.OPT_SHOW_EDITOR] = True
+        self.assertTrue((await self.sync(history_v1=True, **attrs))[1]["history_v1"])
+
+    async def test_history_negotiation_defers_unsent_write_and_legacy_still_works(self):
+        self.setup_ready()
+        _, reply = await self.sync(history_capable_v1=True)
+        self.assertTrue(reply["history_v1"])
+        self.assertEqual(self.bridge.history_view(FIRST)["status"], "unsupported")
+        self.assertEqual((await self.post_history([]))[0], 409)
+        task = asyncio.create_task(self.bridge.complete(FIRST, UID))
+        await asyncio.sleep(0)
+        self.assertIsNone((await self.sync(history_capable_v1=True))[1]["command"])
+        _, reply = await self.sync(history_v1=True, history_capable_v1=True)
+        cmd = reply["command"]
+        self.assertIsNotNone(cmd)
+        completed = dict(self.item, done=True)
+        self.assertEqual((await self.sync(history_v1=True, lists={FIRST: [completed], SECOND: []}))[0], 400)
+        # A Mac returning to legacy after delivery must not confirm a command issued in active-only mode.
+        ack = {"id": cmd["id"], "saved": True}
+        await self.sync(lists={FIRST: [completed], SECOND: []}, ack=ack)
+        with self.assertRaises(HAError):
+            await task
+        self.assertTrue(self.bridge.lists[FIRST][UID]["done"])
+
+    async def test_history_pages_atomic_and_do_not_change_active_availability_or_events(self):
+        no_alarm = {k: v for k, v in self.item.items() if k not in ("alarm", "due")}
+        active = [dict(no_alarm, uid=f"{i:064x}") for i in range(100, 137)]
+        await self.start_history(lists={FIRST: active, SECOND: [self.item]})
+        self.assertEqual(self.bridge.history_view(FIRST)["status"], "waiting")
+        self.assertEqual(len(self.bridge.lists[FIRST]), 37)
+        self.assertEqual(len(PilotTodo(self.bridge, FIRST, "Undated")._attr_todo_items), 37)
+        snapshot = json.loads(self.events[-1][1]["snapshot_json"][3:])
+        self.assertEqual([alarm["key"] for alarm in snapshot["alarms"]], [f"{SECOND}:{UID}"])
+        observed = (self.bridge.items_at, self.bridge.received, self.bridge.last, len(self.events))
+        scan = [self.history_row(f"{i:064x}") for i in range(50)]
+        self.assertEqual((await self.post_history(scan, last=False))[0], 200)
+        self.assertEqual(self.bridge.history_view(FIRST)["items"], [])
+        self.assertEqual((await self.post_history([self.history_row("e" * 64)], offset=100))[0], 409)
+        newest = self.history_row("9" * 64, completed_ms=self.counter - 1)
+        self.assertEqual((await self.post_history([newest], offset=50))[0], 200)
+        self.assertEqual(self.bridge.history_view(FIRST)["items"][0], newest)
+        self.assertEqual(len(self.bridge.history_view(FIRST)["items"]), 51)
+        self.assertEqual(self.bridge.history_view(SECOND)["status"], "waiting")
+        self.assertEqual((self.bridge.items_at, self.bridge.received, self.bridge.last, len(self.events)), observed)
+        self.assertEqual((await self.post_history([], slot=SECOND))[0], 200)
+        self.assertEqual(self.bridge.history_view(SECOND), {"status": "ready", "items": [], "more": False})
+
+    async def test_history_outside_policy_replay_expiry_and_reopen_from_phone(self):
+        await self.start_history(lists={FIRST: [], SECOND: []})
+        row = self.history_row()
+        self.assertEqual((await self.post_history([row], slot=THIRD))[0], 409)
+        self.assertEqual((await self.post_history([row], sid="3" * 32))[0], 409)
+        self.assertEqual((await self.post_history([row], ts=self.counter - app.HISTORY_DAYS_MS))[0], 400)
+        self.assertEqual((await self.post_history([row]))[0], 200)
+        good_ts = self.counter
+        self.assertEqual((await self.post_history([], ts=good_ts))[0], 409)
+        self.assertEqual(self.bridge.history_view(FIRST)["items"], [row])
+        self.assertEqual((await self.sync(history_v1=True))[0], 200)  # iPhone reopens, Mac sees active again
+        self.assertEqual(self.bridge.history_view(FIRST)["items"], [])
+        self.assertEqual((await self.post_history([row]))[0], 200)  # stale in-flight history can't re-add it
+        self.assertEqual(self.bridge.history_view(FIRST)["items"], [])
+        with patch.object(app.time, "monotonic", return_value=self.bridge.received + app.HISTORY_TTL + 1):
+            self.bridge.refresh_availability()
+            self.assertEqual(self.bridge.history_view(FIRST)["status"], "waiting")
+        self.entry.options["policy"] = "replacement"
+        self.assertEqual((await self.post_history([row]))[0], 409)
+        self.assertEqual(self.bridge.history_view(FIRST)["status"], "unsupported")
+
+    async def test_active_completion_requires_command_proof_and_absence_even_if_history_arrived(self):
+        for case in ("confirmed", "plain_ack", "wrong_uid", "still_active", "save_failed"):
+            with self.subTest(case=case):
+                await self.start_history()
+                task = asyncio.create_task(self.bridge.complete(FIRST, UID))
+                await asyncio.sleep(0)
+                cmd = (await self.sync(history_v1=True))[1]["command"]
+                ack = {"id": cmd["id"], "saved": case != "save_failed"}
+                if case in ("confirmed", "still_active", "wrong_uid"):
+                    ack["completed_uid"] = "9" * 64 if case == "wrong_uid" else UID
+                await self.catalog_only(history_v1=True, policy="test-policy", ack=ack)
+                await self.post_history([self.history_row()])
+                self.assertFalse(self.bridge.pending["future"].done())
+                await self.sync(history_v1=True, ack=ack, lists={FIRST: [self.item] if case == "still_active" else [], SECOND: []})
+                if case == "confirmed":
+                    await task
+                else:
+                    with self.assertRaises(HAError):
+                        await task
+
+    async def test_reopen_uses_current_history_and_needs_save_ack_and_active_item(self):
+        for case in ("confirmed", "no_active", "save_failed", "revoked"):
+            with self.subTest(case=case):
+                await self.start_history(lists={FIRST: [], SECOND: []})
+                row = self.history_row()
+                await self.post_history([row])
+                request = asyncio.create_task(self.bridge.reopen(FIRST, UID, row["rev"]))
+                await asyncio.sleep(0)
+                _, reply = await self.sync(history_v1=True, lists={FIRST: [], SECOND: []})
+                cmd = reply["reopen_command"]
+                self.assertIsNone(reply["command"])
+                self.assertEqual((cmd["uid"], cmd["rev"], cmd["completed_ms"]), (UID, row["rev"], row["completed_ms"]))
+                self.assertFalse(request.done())
+                if case == "revoked":
+                    self.entry.options["write"] = []
+                ack = {"id": cmd["id"], "saved": case != "save_failed"}
+                active = [self.item] if case != "no_active" else []
+                await self.sync(history_v1=True, ack=ack, lists={FIRST: active, SECOND: []})
+                if case == "confirmed":
+                    await request
+                    self.assertEqual(self.bridge.history_view(FIRST)["items"], [])
+                else:
+                    with self.assertRaises(HAError):
+                        await request
+
+    async def test_reopen_refuses_wrong_revision_recurring_read_only_or_full_list(self):
+        await self.start_history(lists={FIRST: [], SECOND: []})
+        row = self.history_row()
+        await self.post_history([row])
+        with self.assertRaises(HAError):
+            await self.bridge.reopen(FIRST, UID, "3" * 64)
+        with patch.dict(self.entry.options, write=[]):
+            with self.assertRaises(HAError):
+                await self.bridge.reopen(FIRST, UID, row["rev"])
+        await self.post_history([{**row, "recurring": True}])
+        with self.assertRaises(HAError):
+            await self.bridge.reopen(FIRST, UID, row["rev"])
+        await self.post_history([row])
+        await self.sync(history_v1=True, lists={FIRST: [dict(self.item, uid=f"{i:064x}") for i in range(100)], SECOND: []})
+        with self.assertRaises(HAError):
+            await self.bridge.reopen(FIRST, UID, row["rev"])
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_history_websocket_only_for_admin_and_enabled_selected_entities(self):
+        await self.start_history(lists={FIRST: [], SECOND: []})
+        row = self.history_row()
+        await self.post_history([row])
+        entity = SimpleNamespace(platform=app.DOMAIN, domain="todo", disabled_by=None, config_entry_id="bridge", unique_id=FIRST)
+        self.entry.state, self.entry.runtime_data = app.ConfigEntryState.LOADED, self.bridge
+        self.hass.config_entries.async_get_entry = Mock(return_value=self.entry)
+        connection = SimpleNamespace(user=SimpleNamespace(is_admin=False), send_error=Mock(), send_result=Mock())
+        msg = {"id": 1, "entity_id": "todo.test", "uid": UID, "rev": row["rev"]}
+        with patch.object(app.er, "async_get", return_value=SimpleNamespace(async_get=Mock(return_value=entity)), create=True):
+            with self.assertRaises(HAError):
+                app._ws_history(self.hass, connection, msg)
+            with self.assertRaises(HAError):
+                app._ws_reopen(self.hass, connection, msg)
+            connection.user.is_admin = True
+            app._ws_history(self.hass, connection, msg)
+            self.assertEqual(connection.send_result.call_args.args[1]["items"], [row])
+            entity.unique_id = THIRD
+            app._ws_history(self.hass, connection, msg)
+            connection.send_error.assert_called_once()
+            app._ws_reopen(self.hass, connection, msg)
+            with self.assertRaises(HAError):
+                await connection.response_task
 
     def test_due_parser_rejects_fractional_and_non_aware_times(self):
         for bad in (datetime(2028, 3, 1), datetime(2028, 3, 1, microsecond=5, tzinfo=timezone.utc)):

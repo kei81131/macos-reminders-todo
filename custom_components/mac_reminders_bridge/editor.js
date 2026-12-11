@@ -113,6 +113,7 @@ class MacRemindersEditor extends HTMLElement {
     super();
     this._root = this.attachShadow({ mode: "open" });
     this._epoch = 0;
+    this._historyRequest = 0;
     this._saving = false;
     this._items = [];
     this._root.innerHTML = `
@@ -142,11 +143,17 @@ class MacRemindersEditor extends HTMLElement {
         button:disabled { opacity: .55; cursor: not-allowed; }
         button:focus-visible { outline: 2px solid var(--primary-color, #1769aa); outline-offset: -2px; }
         ul { margin: 0; padding: 0; list-style: none; }
+        #history { margin-block-start: 20px; border-top: 1px solid var(--divider-color, #bbb); padding-block-start: 12px; }
+        #history summary { cursor: pointer; font-weight: 600; }
+        .history-label { padding: 8px 4px; border-bottom: 1px solid var(--divider-color, #bbb); }
+        .history-label small, #history-status { display: block; color: var(--secondary-text-color, #666); }
+        #history-status:empty { display: none; }
         .row { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: start; }
         .reminder { display: grid; gap: 2px; min-height: 44px; padding: 8px 4px; border-radius: 0; border-bottom: 1px solid var(--divider-color, #bbb); }
         .reminder:hover, .list-button:hover { background: var(--ha-card-background, var(--card-background-color, #eee)); }
         .complete { width: 44px; height: 44px; display: grid; place-items: center; border: 0; background: transparent; padding: 0; }
         .complete::before { content: ""; width: 18px; height: 18px; box-sizing: border-box; border: 1.5px solid var(--secondary-text-color, #777); border-radius: 50%; }
+        .reopen::before { content: "✓"; display: grid; place-items: center; font-size: 12px; line-height: 1; background: var(--primary-color, #1769aa); color: var(--text-primary-color, white); border-color: transparent; }
         .complete:not(:disabled):hover::before, .complete[aria-busy="true"]::before { border-color: var(--primary-color, #1769aa); background: var(--primary-color, #1769aa); box-shadow: inset 0 0 0 3px var(--card-background-color, white); }
         small { color: var(--secondary-text-color, #666); }
         .overdue { color: var(--error-color, #c0392b); }
@@ -175,6 +182,12 @@ class MacRemindersEditor extends HTMLElement {
             <p id="completion" role="status" hidden></p>
             <p id="completion-error" class="error" role="alert" hidden></p>
             <ul id="items" aria-label="未完成提醒"></ul>
+            <details id="history" hidden>
+              <summary>已完成 · 最近 30 日</summary>
+              <p id="history-status" role="status"></p>
+              <ul id="history-items" aria-label="最近完成嘅提醒"></ul>
+              <button id="history-more" type="button" hidden>顯示更多</button>
+            </details>
           </section>
         </div>
       </main>
@@ -190,6 +203,13 @@ class MacRemindersEditor extends HTMLElement {
         </form>
       </dialog>`;
     this._get("refresh").addEventListener("click", () => this._select(this._source));
+    this._get("history").addEventListener("toggle", () => {
+      if (this._get("history").open) this._loadHistory(true);
+    });
+    this._get("history-more").addEventListener("click", () => {
+      this._historyShown += 50;
+      this._drawHistory();
+    });
     this._get("cancel").addEventListener("click", () => this._dialog.close());
     this._get("date").addEventListener("input", () => { if (!this._get("date").value) this._get("time").value = ""; });
     this._get("destination").addEventListener("change", () => this._renderFields());
@@ -250,7 +270,10 @@ class MacRemindersEditor extends HTMLElement {
       if (this._dialog.open && this._editing && !this._saving) this._refreshDestination();
     }
     if (force || source !== previous) this._select(source);
-    else this._updateListDisplay();
+    else {
+      this._updateListDisplay();
+      this._loadHistory();
+    }
   }
 
   _updateListDisplay() {
@@ -270,6 +293,7 @@ class MacRemindersEditor extends HTMLElement {
 
   _stop() {
     this._epoch++;
+    this._historyRequest++;
     if (this._unsubscribe) {
       this._unsubscribe.then((unsubscribe) => unsubscribe()).catch(() => {});
       this._unsubscribe = null;
@@ -279,9 +303,19 @@ class MacRemindersEditor extends HTMLElement {
   _select(source, notice = "") {
     this._stop();
     const epoch = this._epoch;
+    const sameList = this._source === source;
     this._source = source;
     this._items = [];
     this._loaded = false;
+    const details = this._get("history");
+    if (!sameList) details.open = false;
+    details.hidden = !source;
+    this._historySignature = undefined;
+    this._historyRows = [];
+    this._historyShown = 50;
+    this._get("history-status").textContent = "";
+    this._drawHistory();
+    this._loadHistory();
     this._completionMessage("");
     this._updateListDisplay();
     this._drawItems();
@@ -300,6 +334,83 @@ class MacRemindersEditor extends HTMLElement {
     this._unsubscribe.catch(() => {
       if (epoch === this._epoch) status.textContent = "暫時讀唔到清單。請等 Mac 同步，再按「重新整理」。";
     });
+  }
+
+  async _loadHistory(force = false) {
+    const source = this._source;
+    if (!source || !this._hass || !this._get("history").open) return;
+    const state = this._hass.states?.[source];
+    const signature = JSON.stringify([state?.attributes?.mac_reminders_history_revision, !!available(state), canComplete(state)]);
+    if (!force && this._historySignature === signature) return;
+    this._historySignature = signature;
+    const request = ++this._historyRequest;
+    const status = this._get("history-status");
+    if (!this._historyRows?.length) status.textContent = "載入完成紀錄中…";
+    try {
+      const result = await this._hass.callWS({type: "mac_reminders_bridge/history", entity_id: source});
+      if (request !== this._historyRequest || !this.isConnected) return;
+      this._historyRows = result.status === "ready" && Array.isArray(result.items) ? result.items : [];
+      status.textContent = result.status === "unsupported" ? "未收到支援完成紀錄嘅 Mac 同步，請確認 Mac bridge 已升級。"
+        : result.status !== "ready" ? "未收到最新完成紀錄，請等 Mac 同步。"
+        : result.more ? "只顯示最近 30 日內最新嘅 1,000 項。"
+        : this._historyRows.length ? "" : "最近 30 日冇已完成提醒。";
+    } catch {
+      if (request !== this._historyRequest || !this.isConnected) return;
+      this._historyRows = [];
+      status.textContent = "暫時讀唔到完成紀錄，請稍後重新整理。";
+    }
+    this._drawHistory();
+  }
+
+  _drawHistory() {
+    const source = this._source;
+    const rows = this._historyRows ?? [];
+    const shown = this._historyShown ?? 50;
+    this._get("history-items").replaceChildren(...rows.slice(0, shown).map((item) => {
+      const row = document.createElement("li");
+      row.className = "row history-row";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "complete reopen";
+      toggle.dataset.uid = item.uid;
+      toggle.dataset.recurring = String(item.recurring);
+      toggle.setAttribute("aria-label", `標記未完成：${item.title || "（無標題）"}`);
+      toggle.addEventListener("click", () => void this._reopen(source, item));
+      const label = document.createElement("div");
+      label.className = "history-label";
+      const title = document.createElement("span");
+      title.className = "title";
+      title.textContent = item.title || "（無標題）";
+      const completed = document.createElement("small");
+      const when = new Date(item.completed_ms);
+      if (Number.isFinite(when.getTime())) completed.textContent = `${dateLabel.format(when)} ${timeLabel.format(when)}`;
+      label.append(title, completed);
+      row.append(toggle, label);
+      return row;
+    }));
+    this._get("history-more").hidden = rows.length <= shown;
+    this._updateCompleteButtons();
+  }
+
+  async _reopen(source, item) {
+    if (this._completion || this._saving || this._dialog.open || this._source !== source || item.recurring
+        || !canComplete(this._hass?.states?.[source]) || !this._historyRows.includes(item)) return;
+    this._completion = { source, uid: item.uid };
+    this._updateCompleteButtons();
+    this._completionMessage("等候 Mac 確認…");
+    try {
+      await this._hass.callWS({type: "mac_reminders_bridge/reopen", entity_id: source, uid: item.uid, rev: item.rev});
+      if (this.isConnected && this._source === source) {
+        this._completionMessage("已標記未完成。");
+        void this._loadHistory(true);
+      }
+    } catch (err) {
+      if (this.isConnected && this._source === source) this._completionMessage("",
+        `未能確認重新開啟。請先喺 Apple 提醒事項核對。${err?.message ? `（${err.message}）` : ""}`);
+    } finally {
+      this._completion = null;
+      this._updateCompleteButtons();
+    }
   }
 
   _drawItems() {
@@ -338,12 +449,14 @@ class MacRemindersEditor extends HTMLElement {
   _updateCompleteButtons() {
     const state = this._hass?.states?.[this._source];
     const enabled = canComplete(state);
-    for (const button of this._get("items").querySelectorAll(".complete")) {
-      button.disabled = !enabled || !!this._completion;
+    for (const button of this._root.querySelectorAll(".complete")) {
+      const reopen = button.classList.contains("reopen");
+      const recurring = reopen && button.dataset.recurring === "true";
+      button.disabled = recurring || !enabled || !!this._completion;
       const busy = this._completion?.source === this._source && this._completion.uid === button.dataset.uid;
       button.setAttribute("aria-busy", String(busy));
       button.title = busy ? "等候 Mac 確認…" : !available(state) ? "清單暫時離線"
-        : enabled ? "標記完成" : "未授權喺 HA 標記完成";
+        : recurring ? "重複提醒請喺 Apple 提醒事項處理" : enabled ? (reopen ? "標記未完成" : "標記完成") : "未授權喺 HA 更改完成狀態";
     }
   }
 

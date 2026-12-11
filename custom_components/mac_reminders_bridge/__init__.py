@@ -11,7 +11,7 @@ from aiohttp import web
 from cryptography.exceptions import InvalidTag
 import probatio
 
-from homeassistant.components import frontend, panel_custom, webhook
+from homeassistant.components import frontend, panel_custom, webhook, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
@@ -22,8 +22,9 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
-from .protocol import (COMMAND_MS, FRESH_MS, MAX_BOX, MAX_ITEMS, PAIR, REQUEST, RESPONSE, REQ_ID,
-                       derive_key, edit_matches, seal, unseal, valid_ack, validate_catalog, validate_header, validate_lists)
+from .protocol import (COMMAND_MS, FRESH_MS, HISTORY_DAYS_MS, HISTORY_TTL, MAX_BOX, MAX_ITEMS, PAIR,
+                       REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, seal, unseal, valid_ack, valid_id,
+                       validate_catalog, validate_header, validate_history, validate_lists)
 
 DOMAIN = "mac_reminders_bridge"
 SIGNAL = f"{DOMAIN}_snapshot"
@@ -57,6 +58,11 @@ class Bridge:
         self.online = False
         self.edit_v1 = False
         self.move_v1 = False
+        self.history_scope = None  # (Mac session, authorized selection policy)
+        self.history = {}
+        self.history_pages = {}
+        self.history_last = {}
+        self.history_revision = 0
         self.catalog = {}
         self.lists = {}
         self.pending = None
@@ -99,11 +105,73 @@ class Bridge:
             self.online = False
         if self.items_at is not None and clock - self.items_at > FRESH_MS / 1000:
             self.items_at = None
-        if old != (self.online, self.items_at):
+        expired = {slot for slot, (_, _, received) in self.history.items() if clock - received > HISTORY_TTL}
+        for slot in expired:
+            self.history.pop(slot)
+        for slot, (_, _, started) in tuple(self.history_pages.items()):
+            if clock - started > HISTORY_TTL:
+                self.history_pages.pop(slot)
+        if expired:
+            self.history_revision += 1
+        if expired or old != (self.online, self.items_at):
             async_dispatcher_send(self.hass, SIGNAL)
+
+    def history_view(self, slot):
+        if self.history_scope != (self.sid, self.policy):
+            return {"status": "unsupported", "items": [], "more": False}
+        snapshot = self.history.get(slot)
+        if (not self.online or slot not in self.catalog or snapshot is None
+            or time.monotonic() - snapshot[2] > HISTORY_TTL):
+            return {"status": "waiting", "items": [], "more": False}
+        rows, more, _ = snapshot
+        cutoff = now_ms() - HISTORY_DAYS_MS
+        return {"status": "ready", "items": [r for r in rows if r["completed_ms"] >= cutoff], "more": more}
+
+    def _receive_history(self, data):
+        ts = data["ts"]
+        page = validate_history(data["history"], ts)
+        slot = page["slot"]
+        if (not self.online or self.received is None or time.monotonic() - self.received > FRESH_MS / 1000
+            or data.get("policy") != self.policy
+            or self.history_scope != (data["sid"], self.policy)
+            or slot not in self.selection or slot not in self.catalog):
+            return response(b"", 409)
+        if ts <= self.history_last.get(slot, 0):
+            return response(b"", 409)
+        clock = time.monotonic()
+        if page["offset"] == 0:
+            rows, started = [], clock
+        else:
+            batch = self.history_pages.get(slot)
+            if (not batch or batch[0] != page["scan"] or len(batch[1]) != page["offset"]
+                or clock - batch[2] > HISTORY_TTL):
+                return response(b"", 409)
+            _, rows, started = batch
+        rows = rows + page["rows"]
+        if page["last"]:
+            if len({r["uid"] for r in rows}) != len(rows):
+                raise ValueError("duplicate history UID")
+            self.history_pages.pop(slot, None)
+            # A newer active scan is authoritative for reopened items.
+            active = {uid for active_rows in self.lists.values() for uid in active_rows}
+            rows = sorted((r for r in rows if r["uid"] not in active and r["completed_ms"] >= ts - HISTORY_DAYS_MS),
+                          key=lambda r: (-r["completed_ms"], r["uid"]))
+            more = page["more"]
+            before = self.history.get(slot)
+            self.history[slot] = (rows, more, clock)
+            if before is None or before[:2] != (rows, more):
+                self.history_revision += 1
+                async_dispatcher_send(self.hass, SIGNAL)
+        else:
+            self.history_pages[slot] = (page["scan"], rows, started)
+        self.history_last[slot] = ts
+        return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True}))
 
     async def complete(self, slot, uid):
         await self._write(slot, uid)
+
+    async def reopen(self, slot, uid, rev):
+        await self._write(slot, uid, reopen_rev=rev)
 
     async def edit(self, slot, uid, changes):
         await self._write(slot, uid, changes)
@@ -130,20 +198,35 @@ class Bridge:
                     and slot in self.lists and destination in self.lists)
         if operation == "edit":
             return slot in self.editable and self.edit_v1
+        if operation == "reopen":
+            return (slot in self.writable and slot in self.selection and slot in self.lists
+                    and self.history_scope == (self.sid, self.policy)
+                    and self.entry.options.get(OPT_SHOW_EDITOR) is True)
         return slot in self.writable
 
-    async def _write(self, slot, uid, changes=None, *, destination=None):
-        operation = "move" if destination is not None else "edit" if changes is not None else "complete"
+    def _reopen_candidate(self, slot, uid):
+        if len(self.lists.get(slot, {})) >= MAX_ITEMS or uid in self.lists.get(slot, {}):
+            return None
+        return next((row for row in self.history_view(slot)["items"] if row["uid"] == uid), None)
+
+    async def _write(self, slot, uid, changes=None, *, destination=None, reopen_rev=None):
+        operation = ("reopen" if reopen_rev is not None else "move" if destination is not None
+                     else "edit" if changes is not None else "complete")
         allowed = self._write_allowed(operation, slot, destination)
         self.refresh_availability()
         if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
             or not allowed):
             raise HomeAssistantError(f"Mac or list is not ready to {operation} this reminder. Nothing queued.")
-        item = self.lists.get(slot, {}).get(uid)
-        if item is None or item["recurring"] or (operation != "complete" and item["done"]):
-            raise HomeAssistantError(f"Cannot {operation} this reminder from HA. Use Apple Reminders.")
-        if item["done"]:
-            return
+        if operation == "reopen":
+            item = self._reopen_candidate(slot, uid)
+            if not item or item["rev"] != reopen_rev or item["recurring"]:
+                raise HomeAssistantError("Cannot reopen this reminder: stale history, recurring reminder, or 100 active items. Check Apple Reminders.")
+        else:
+            item = self.lists.get(slot, {}).get(uid)
+            if item is None or item["recurring"] or (operation != "complete" and item["done"]):
+                raise HomeAssistantError(f"Cannot {operation} this reminder from HA. Use Apple Reminders.")
+            if item["done"]:
+                return
         if self.pending is not None:
             raise HomeAssistantError("Another reminder change is in progress. Please wait.")
         future = asyncio.get_running_loop().create_future()
@@ -152,6 +235,8 @@ class Bridge:
             cmd["changes"] = changes
         elif operation == "move":
             cmd["destination"] = destination
+        elif operation == "reopen":
+            cmd["completed_ms"] = item["completed_ms"]
         pending = self.pending = {"command": cmd, "operation": operation, "future": future, "sent": False,
                                   "sid": self.sid, "policy": self.policy, "before": item}
         try:
@@ -190,7 +275,11 @@ class Bridge:
                 return self._pair(box, now)
             data = unseal(self.key, REQUEST, box)
             validate_header(data, now)
+            if "history" in data:
+                return self._receive_history(data)
             catalog = validate_catalog(data.get("catalog"))
+            if "history_v1" in data and type(data["history_v1"]) is not bool:
+                raise ValueError("history mode")
             if data.get("ack") is not None and not valid_ack(data["ack"]):
                 raise ValueError("ack")
             selected = {k: name for k, name in self.selection.items() if k in catalog}
@@ -200,6 +289,8 @@ class Bridge:
                 items = validate_lists(items, selected)
                 if items.keys() != selected.keys():
                     raise ValueError("partial scan")
+                if data.get("history_v1") is True and any(r["done"] for rows in items.values() for r in rows):
+                    raise ValueError("completed item in active snapshot")
             ts = data["ts"]
             if self.last is not None and ts <= self.last:
                 return response(b"", 409)
@@ -215,24 +306,50 @@ class Bridge:
         if items is not None:
             self.edit_v1 = data.get("edit_v1") is True
             self.move_v1 = data.get("move_v1") is True
+        old_scope = self.history_scope
+        scope = (data["sid"], self.policy)
+        if policy_matches and data.get("history_v1") is True:
+            self.history_scope = scope
+        else:
+            self.history_scope = None
+        history_changed = old_scope != self.history_scope
+        if history_changed:
+            self.history.clear()
+            self.history_pages.clear()
+            self.history_last.clear()
+        for slot in (self.history.keys() | self.history_pages.keys() | self.history_last.keys()) - selected.keys():
+            self.history.pop(slot, None)
+            self.history_pages.pop(slot, None)
+            self.history_last.pop(slot, None)
+            history_changed = True
         self.last, self.sid, self.catalog = ts, data["sid"], catalog
         self.received = time.monotonic() - max(0, now - ts) / 1000
         self.online = True
-        command = edit_command = move_command = None
+        command = edit_command = move_command = reopen_command = None
         changed = False
         if items is not None:
             latest = {slot: {row["uid"]: row for row in rows} for slot, rows in items.items()}
             changed = self.items_at is None or latest != self.lists
             self.items_at, self.lists = self.received, latest
-            alarms = [{"key": f"{slot}:{item['uid']}", "when_ms": item["alarm"]}
+            if self.history:
+                active = {uid for rows in latest.values() for uid in rows}
+                for slot, (rows, more, received) in self.history.items():
+                    kept = [r for r in rows if r["uid"] not in active]
+                    if len(kept) != len(rows):
+                        self.history[slot] = (kept, more, received)
+                        history_changed = True
+            # Swift omits optional nil fields. An undated or alarm-free reminder still belongs in the snapshot.
+            alarms = [{"key": f"{slot}:{item['uid']}", "when_ms": alarm}
                       for slot, rows in self.lists.items() for item in rows.values()
-                      if not item["done"] and item["alarm"] is not None and ts - 15000 <= item["alarm"] <= ts + 604800000]
+                      if not item["done"] and (alarm := item.get("alarm")) is not None and ts - 15000 <= alarm <= ts + 604800000]
             # Node-RED must not schedule against an incomplete or oversized scan.
             if len(alarms) <= MAX_ALARMS and (self.last_alarm_event is None or ts > self.last_alarm_event):
                 self.last_alarm_event = ts
                 hass.bus.async_fire(EVENT, {"type": "recovery_snapshot", "source": "mac-reminders-bridge",
                     "snapshot_json": "v1:" + json.dumps({"generated_ms": ts, "alarms": alarms}, separators=(",", ":"))})
-        if changed or had_edit != self.edit_v1 or had_move != self.move_v1:
+        if history_changed:
+            self.history_revision += 1
+        if changed or history_changed or had_edit != self.edit_v1 or had_move != self.move_v1:
             async_dispatcher_send(hass, SIGNAL)
         if pending := self.pending:
             cmd, future = pending["command"], pending["future"]
@@ -242,7 +359,8 @@ class Bridge:
             destination = cmd.get("destination")
             allowed = self._write_allowed(operation, slot, destination)
             if not future.done():
-                if pending["sid"] != self.sid or pending["policy"] != self.policy or not allowed:
+                if (pending["sid"] != self.sid or pending["policy"] != self.policy or not allowed
+                    or (pending["sent"] and pending["history_scope"] != self.history_scope)):
                     future.set_result(False)
                 elif items is not None and pending["sent"] and ack and ack["id"] == cmd["id"]:
                     if operation == "move":
@@ -252,31 +370,80 @@ class Bridge:
                                      and edit_matches(target_item, {}, pending["before"]))
                     elif operation == "edit":
                         confirmed = edit_matches(current, cmd["changes"], pending["before"])
+                    elif operation == "reopen":
+                        confirmed = current and not current["done"] and not current["recurring"]
+                    elif self.history_scope is not None:
+                        confirmed = current is None and ack.get("completed_uid") == cmd["uid"]
                     else:
                         confirmed = current and current["done"]
                     future.set_result(bool(ack["saved"] and confirmed))
-                elif items is not None and not pending["sent"]:
-                    if (now >= cmd["expires"] or not current or current["recurring"]
-                        or current["rev"] != cmd["rev"] or (operation != "complete" and current["done"])
+                elif (items is not None and not pending["sent"]
+                      and (data.get("history_capable_v1") is not True or self.history_scope is not None)):
+                    candidate = self._reopen_candidate(slot, cmd["uid"]) if operation == "reopen" else current
+                    if (now >= cmd["expires"] or not candidate or candidate["recurring"]
+                        or candidate["rev"] != cmd["rev"]
+                        or (operation in ("move", "edit") and candidate["done"])
                         or (operation == "move" and len(self.lists[destination]) >= MAX_ITEMS)):
                         future.set_result(False)
                     else:
                         pending["sent"] = True
+                        pending["history_scope"] = self.history_scope
                         if operation == "move":
                             pending["target_uids"] = set(self.lists[destination])
                             move_command = cmd
                         elif operation == "edit":
                             # Old decoders ignore the new fields; never send them as completions.
                             edit_command = cmd
+                        elif operation == "reopen":
+                            reopen_command = cmd
                         else:
                             command = cmd
         return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True,
-            "selection": sorted(selected), "policy": self.policy, "command": command,
-            "edit_command": edit_command, "move_command": move_command}))
+            "selection": sorted(selected), "policy": self.policy, "history_v1": True, "command": command,
+            "edit_command": edit_command, "move_command": move_command, "reopen_command": reopen_command}))
+
+
+def _editor_list(hass, entity_id):
+    entity = er.async_get(hass).async_get(entity_id)
+    if (entity and entity.platform == DOMAIN and entity.domain == "todo"
+        and not entity.disabled_by and entity.config_entry_id):
+        entry = hass.config_entries.async_get_entry(entity.config_entry_id)
+        bridge = getattr(entry, "runtime_data", None)
+        if (entry is not None and entry.state is ConfigEntryState.LOADED and isinstance(bridge, Bridge)
+            and entry.options.get(OPT_SHOW_EDITOR) is True and entity.unique_id in bridge.selection):
+            return bridge, entity.unique_id
+    return None
+
+
+@websocket_api.websocket_command({"type": f"{DOMAIN}/history", probatio.Required("entity_id"): cv.strict_entity_id})
+@websocket_api.require_admin
+@callback
+def _ws_history(hass, connection, msg):
+    if target := _editor_list(hass, msg["entity_id"]):
+        bridge, slot = target
+        connection.send_result(msg["id"], bridge.history_view(slot))
+    else:
+        connection.send_error(msg["id"], "not_found", "No enabled history for this iCloud Reminders list.")
+
+
+@websocket_api.websocket_command({"type": f"{DOMAIN}/reopen", probatio.Required("entity_id"): cv.strict_entity_id,
+                                 probatio.Required("uid"): str, probatio.Required("rev"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _ws_reopen(hass, connection, msg):
+    if not valid_id(msg["uid"]) or not valid_id(msg["rev"]):
+        raise ServiceValidationError("Invalid reminder identifier or revision.")
+    if not (target := _editor_list(hass, msg["entity_id"])):
+        raise ServiceValidationError("No enabled history for this iCloud Reminders list.")
+    bridge, slot = target
+    await bridge.reopen(slot, msg["uid"], msg["rev"])
+    connection.send_result(msg["id"])
 
 
 async def async_setup(hass, _config):
     """Register the editor module and move action, but do not show a panel yet."""
+    websocket_api.async_register_command(hass, _ws_history)
+    websocket_api.async_register_command(hass, _ws_reopen)
     # Serve only the editor module, never the integration directory or user data.
     await hass.http.async_register_static_paths([
         StaticPathConfig(EDITOR_URL, str(Path(__file__).with_name("editor.js")), cache_headers=False),
@@ -326,7 +493,7 @@ async def _async_setup_editor_options(hass, entry):
             if not registered:
                 await panel_custom.async_register_panel(
                     hass, EDITOR_PANEL, "mac-reminders-editor", sidebar_title="iCloud Reminders",
-                    sidebar_icon="mdi:clipboard-edit-outline", module_url=f"{EDITOR_URL}?v=2", require_admin=True,
+                    sidebar_icon="mdi:clipboard-edit-outline", module_url=f"{EDITOR_URL}?v=3", require_admin=True,
                 )
                 registered = True
         else:
