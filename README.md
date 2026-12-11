@@ -6,9 +6,9 @@
 ## 安裝前
 
 - **HA Core `2026.11.3` 或以上**。
-- 一部已登入 iCloud、開啟「提醒事項」嘅 Mac (已在 **macOS Monterey `12.7.2`** 測試成功)。
+- 一部已登入 iCloud 及同步「提醒事項」嘅 Mac (已在 **macOS Monterey `12.7.2`** 測試成功)。
 - Mac 需要裝有 Swift 嘅 Command Line Tools，並能連到 HA。
-- Mac 離線或未登入時會暫停同步，HA 唔可以寫回；重啟後登入原本配對嘅用戶，Bridge 會自動恢復同步。
+- Mac 離線或未登入時會暫停同步，HA entities 會變 Unavailiable；重啟登入後，Bridge 會自動恢復同步。
 
 ## 快速入門
 
@@ -40,7 +40,7 @@ https://github.com/kei81131/macos-reminders-todo
 
 ## 日常用法
 
-- **HA To-do lists**：按圓圈勾完成；可編輯合資格提醒嘅標題、日期同時間。
+- **HA To-do lists**：按圓圈勾完成；可編輯提醒事項嘅標題、日期同時間。
 - **iCloud Reminders 側欄**：預設關閉。可以在 Setting **iCloud Reminders sidebar** 打開；可以睇最近 30 日完成紀錄，亦可喺編輯視窗移動合資格提醒。
 - **原生 To-do 完成紀錄**：喺整合設定開啟 **Completed reminders in To-do lists**；同側欄開關獨立，預設關閉。
 
