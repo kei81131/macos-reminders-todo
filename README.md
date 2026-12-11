@@ -28,7 +28,7 @@
 
 ## 已安裝舊版：保留配對升級
 
-**v0.6.3 預發佈版（每日重複只完成今次）**：HA 整合同 Mac Bridge 都要更新，毋須重新配對。喺 Mac 先下載 [v0.6.3 Release](https://github.com/kei81131/macos-reminders-todo/releases/tag/v0.6.3) 嘅 **Source code (zip)**，解壓後跑 `/bin/bash Install-Bridge.sh --self-test`。見到 `PASS` 先繼續：HACS 用 **Redownload** 揀 `v0.6.3`（如需要，顯示預發佈版本），重啟 HA Core，再喺 Mac 跑 `/bin/bash Install-Bridge.sh --upgrade`。先用獨立測試清單驗收；唔需要改 Node-RED。
+**v0.6.4（每日重複可提前完成）**：HA 整合同 Mac Bridge 都要更新，毋須重新配對。喺 Mac 先下載 [v0.6.4 Release](https://github.com/kei81131/macos-reminders-todo/releases/tag/v0.6.4) 嘅 **Source code (zip)**，解壓後跑 `/bin/bash Install-Bridge.sh --self-test`。見到 `PASS` 先繼續：喺 HACS 更新至 `v0.6.4`（如未見更新提示，可用 **Redownload** 揀新版），重啟 HA Core，再喺 Mac 跑 `/bin/bash Install-Bridge.sh --upgrade`。如果 Mac 已經裝咗 `c434334` 測試分支版並成功驗收，Mac 程式碼同此 Release 相同，今次可只更新 HA。唔需要改 Node-RED。
 
 如果已經用緊 0.6.0 Mac bridge，升級至 **0.6.2** 只需更新 HA 整合同重啟 HA Core；唔使更新 Mac、重新配對或改 Node-RED。用 HACS 安裝可喺整合頁揀 **Redownload → v0.6.2**。只升級唔會更改現有清單權限；喺新畫面按 **Submit** 先會套用三組權限。
 
@@ -55,16 +55,16 @@
 
 ## 每日重複：按圓形完成畫面顯示嗰次
 
-- HA 原生 **To-do lists** 同 **iCloud Reminders** 側欄沿用原本嘅圓形剔號。**測試分支嘅新版 Mac Bridge** 可以直接完成今日、聽日甚至下年到期嗰次，冇設定提早日數上限，亦冇新掣或確認視窗。等畫面顯示下一次後再按，就會完成嗰一次。已發佈嘅 `v0.6.3` Mac Bridge 仍然只限當日。
+- HA 原生 **To-do lists** 同 **iCloud Reminders** 側欄沿用原本嘅圓形剔號。**由 v0.6.4 起，Mac Bridge** 可以直接完成今日、聽日甚至下年到期嗰次，冇設定提早日數上限，亦冇新掣或確認視窗。等畫面顯示下一次後再按，就會完成嗰一次。舊版 `v0.6.3` Mac Bridge 仍然只限當日。
 - 支援嘅提醒種類不變：每日一次、無結束日期、有日期同時間，冇鬧鐘或只有一個非地點鬧鐘。補勾之前日子、其他重複規則、修改重複排程同移動，請繼續用 Apple 提醒事項。
 - Mac 只將今次設定為已完成，唔會自行改期、建立副本或刪除提醒。Apple 產生下一次後，HA 先喺同一清單顯示新一期；其 HA UID 同舊一期唔同。自動化唔好重用舊 UID，亦唔好喺未確認後按標題自動重試。呢個 UID 變更唔影響普通提醒或 Node-RED 嘅通知識別碼。
-- 如果 HA 已裝 `v0.6.3`，試提早完成只需要用測試分支 ZIP 更新 **Mac Bridge**。先跑 `/bin/bash Install-Bridge.sh --self-test`，見 `PASS` 先跑 `/bin/bash Install-Bridge.sh --upgrade`，唔使重新配對。
+- **實機驗收**：用戶已確認喺 HA 提早勾完成後，iPhone 見到同步。升級指引見上文「已安裝舊版：保留配對升級」。
 - **驗收**：只用獨立、非共享嘅 `HA repeat test` 清單。建立獨立每日測試提醒，分別設為今日、聽日同下年；同步後喺 HA 各勾完成一次。核對 HA 有一項原到期日翌日同一時間嘅未完成提醒，Mac／iPhone 有今次完成同下一次未完成，鬧鐘同每日規則不變。如已開啟 HA 完成紀錄，另外核對今次紀錄及重複項目嘅取消完成護欄。逾時或未確認時，先睇 Apple 提醒事項，**唔好再次勾選**。
 
 ### 獨立驗證：唔經 HA 嘅 EventKit 測試
 
 1. 喺 Apple 提醒事項開一張新嘅、唔共享、**未選入 HA** 嘅 iCloud 清單，名叫 `HA early repeat test`。只新增一項 `HA early repeat probe`，到期設為**測試當日嘅聽日**（例如下午 2:00），重複揀每日、無結束日期，唔加地點或額外鬧鐘。唔好用之前嘅測試清單或提醒。
-2. 喺 Mac 下載測試分支嘅 `tools/Test-MacRemindersRepeat.sh`，跑 `/bin/bash "$HOME/Downloads/Test-MacRemindersRepeat.sh" --check-early`。見到 `MODE: early completion` 同 `READY` 先繼續；呢步唔會完成提醒。
+2. 喺 Mac 用此 Release ZIP 入面嘅 `tools/Test-MacRemindersRepeat.sh`，跑 `/bin/bash "$HOME/Downloads/Test-MacRemindersRepeat.sh" --check-early`。見到 `MODE: early completion` 同 `READY` 先繼續；呢步唔會完成提醒。
 3. 跑同一腳本嘅 `--complete-early`，輸入 `COMPLETE TOMORROW`。腳本只完成嗰一項，由 Apple 產生下一次；唔會主動改期、複製或刪除，亦唔會將資料傳去 HA。睇 `AFTER`、`UID_PATTERN` 同 `COMPLETED_COPY`，再喺 iPhone 確認聽日嗰次已完成，後日同一時間仍未完成，重複同鬧鐘保持不變。即使報 `CHECK_MANUALLY`，都唔好再跑寫入測試，先檢查 Apple 提醒事項。
 
 ## 跨清單移動（0.4.0）
