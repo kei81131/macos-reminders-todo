@@ -821,6 +821,43 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 await entity.async_update_todo_item(stale)
         self.assertIsNone(self.bridge.pending)
 
+    async def test_daily_completion_accepts_successive_clicks_on_far_future_occurrences(self):
+        first_due = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=370)
+
+        def occurrence(days, revision):
+            due = first_due + timedelta(days=days)
+            return {**self.item, "recurring": True, "rev": revision * 64, "due": due.isoformat(),
+                    "repeat_next_ms": int((due + timedelta(days=1)).timestamp()) * 1000}
+
+        self.item = occurrence(0, "1")
+        await self.start_history()
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        displayed = set()
+        command_ids = set()
+        for i in range(2):
+            click = replace(entity._attr_todo_items[0], status=Status.COMPLETED)
+            self.assertNotIn(click.uid, displayed)
+            displayed.add(click.uid)
+            request = asyncio.create_task(entity.async_update_todo_item(click))
+            await asyncio.sleep(0)
+            reply = (await self.sync(history_v1=True))[1]
+            self.assertIsNone(reply["command"])
+            cmd = reply["repeat_command"]
+            self.assertEqual((cmd["uid"], cmd["rev"], cmd["next_ms"]),
+                             (UID, self.item["rev"], self.item["repeat_next_ms"]))
+            self.assertNotIn(cmd["id"], command_ids)
+            command_ids.add(cmd["id"])
+            self.item = occurrence(i + 1, str(i + 2))
+            await self.sync(history_v1=True,
+                            ack={"id": cmd["id"], "saved": True, "completed_uid": str(i + 6) * 64})
+            await request
+            entity._refresh()
+            self.assertEqual(entity._attr_todo_items[0].status, Status.NEEDS_ACTION)
+            self.assertEqual(entity._attr_todo_items[0].due, first_due + timedelta(days=i + 1))
+            with self.assertRaises(HAError):
+                await entity.async_update_todo_item(click)  # replay of previous click, not a new click
+        self.assertIsNone(self.bridge.pending)
+
     async def test_daily_completion_fails_closed_on_missing_capability_stale_revision_or_bad_confirmation(self):
         for case in ("old_mac", "revoked", "new_session", "stale", "expired", "no_proof", "old_uid", "active_proof",
                      "save_failed", "no_next", "wrong_next", "unconfirmed_rule"):

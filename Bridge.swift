@@ -169,7 +169,7 @@ private struct DailySchedule {
         cal.timeZone = parts.timeZone ?? .current
         guard let due = cal.date(from: parts), let next = cal.date(byAdding: .day, value: 1, to: due),
               cal.component(.hour, from: due) == hour, cal.component(.minute, from: due) == minute,
-                due.timeIntervalSince1970 >= 0,
+              due.timeIntervalSince1970 >= 0,
               cal.component(.hour, from: next) == hour, cal.component(.minute, from: next) == minute else { return nil }
         let alarms = item.alarms ?? []
         guard alarms.count <= 1 else { return nil }
@@ -179,6 +179,14 @@ private struct DailySchedule {
             else { self.alarm = .relative(first.relativeOffset) }
         } else { self.alarm = .none }
         self.due = due; self.next = next; self.zone = cal.timeZone
+    }
+
+    func canComplete(at now: Date) -> Bool {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = zone
+        // Early completion has no look-ahead limit. Older overdue days are unchanged:
+        // EventKit may skip occurrences while catching up to today.
+        return cal.compare(due, to: now, toGranularity: .day) != .orderedAscending
     }
 }
 
@@ -321,7 +329,7 @@ private final class Pilot {
         return cal.date(from: c).map { iso.string(from: $0) }
     }
 
-    private var repeatAttempts: [String: Date] = [:]
+    private var repeatAttempts: [String: TimeInterval] = [:]
 
     private func row(_ item: EKReminder) -> Row {
         let uid = hash(item.calendarItemIdentifier)
@@ -662,15 +670,14 @@ private final class Pilot {
                   item.calendar.calendarIdentifier == current.calendarIdentifier, let schedule = DailySchedule(item),
                   self.row(item).rev == command.rev, ms(schedule.next) == operation.next_ms else { report(); return }
             let started = Date()
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = schedule.zone
-            guard calendar.isDate(schedule.due, inSameDayAs: started),
-                  let dayEnd = calendar.dateInterval(of: .day, for: started)?.end else { report(); return }
-            // If EventKit hasn't exposed a write yet, don't save this same occurrence again.
+            guard schedule.canComplete(at: started) else { report(); return }
+            // Ignore a retransmitted/stale occurrence while EventKit publishes a save.
+            // A newly displayed occurrence has a different due instant and is not blocked.
             let attempt = "\(command.slot)|\(command.uid)|\(ms(schedule.due))"
-            self.repeatAttempts = self.repeatAttempts.filter { $0.value > started }
-            guard self.repeatAttempts[attempt] == nil, self.repeatAttempts.count < 1000 else { report(); return }
-            self.repeatAttempts[attempt] = dayEnd
+            let uptime = ProcessInfo.processInfo.systemUptime
+            self.repeatAttempts = self.repeatAttempts.filter { $0.value > uptime }
+            guard self.repeatAttempts[attempt] == nil else { report(); return }
+            self.repeatAttempts[attempt] = uptime + 30
             let title = item.title ?? ""
             let oldDue = self.due(item)
             item.isCompleted = true
@@ -875,6 +882,14 @@ if args.count == 2 && args[1] == "--self-test" {
     guard repeatReply?.repeat_command?.request.uid == "item", repeatReply?.repeat_command?.next_ms == 86_401_000,
           repeatReply?.command == nil, moveReply?.repeat_command == nil,
           DailySchedule(sample).map({ $0.next.timeIntervalSince($0.due) == 86_400 && $0.alarm == .relative(-60) }) == true else { exit(1) }
+    // In-memory reminders only; these cases do not write to the event store.
+    // December 12 in Hong Kong.
+    guard let asOf = ISO8601DateFormatter().date(from: "2026-12-11T16:15:00Z") else { exit(1) }
+    for (stamp, allowed) in [("2026-12-11T13:00:00Z", false), ("2026-12-12T13:00:00Z", true),
+                             ("2026-12-13T13:00:00Z", true), ("2027-12-12T13:00:00Z", true)] {
+        sample.dueDateComponents = DueUpdate.parse(stamp, timeZone: hk)?.components
+        guard DailySchedule(sample)?.canComplete(at: asOf) == allowed else { exit(1) }
+    }
     sample.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, end: nil)]
     guard DailySchedule(sample) == nil else { exit(1) }
     print("PASS: offline encryption, webhook, date, alarm, move, history, reopen and daily recurrence validation"); exit(0)
