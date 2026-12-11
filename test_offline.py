@@ -553,10 +553,76 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await flow.async_step_sidebar({app.OPT_SHOW_EDITOR: False}))[app.OPT_SHOW_EDITOR])
 
         await self.sync(move_v1=True)
-        updated = await flow.async_step_lists({"selected": [FIRST, SECOND], "write": [FIRST], "edit": [], "move": []})
+        updated = await flow.async_step_lists({"selected": [FIRST, SECOND]})
         self.assertIs(updated[app.OPT_SHOW_EDITOR], True)
         self.assertEqual(updated["future_key"], before["future_key"])
         self.assertNotEqual(updated["policy"], before["policy"])
+
+    def list_options_flow(self):
+        flow = BridgeOptions()
+        self.entry.runtime_data = self.bridge
+        flow.config_entry = self.entry
+        flow.async_show_form = lambda **kw: kw
+        flow.async_create_entry = lambda **kw: kw["data"]
+        flow.async_abort = lambda **kw: kw
+        return flow
+
+    async def test_sync_selection_is_the_only_field_and_grants_all_three_on_submit(self):
+        self.setup_ready()
+        await self.sync()
+        self.entry.options.update({app.OPT_SHOW_EDITOR: True, app.OPT_SHOW_NATIVE_HISTORY: True})
+        previous = deepcopy(self.entry.options)
+        flow = self.list_options_flow()
+        form = await flow.async_step_lists()
+        self.assertEqual(list(form["data_schema"]), [("selected", repr([FIRST, SECOND]))])
+        self.assertEqual(self.entry.options, previous)  # Opening the form doesn't upgrade existing permissions.
+        self.assertEqual(self.bridge.writable, [FIRST])
+        self.assertEqual(self.bridge.editable, [])
+        self.assertEqual(self.bridge.movable, [])
+
+        updated = await flow.async_step_lists({"selected": [THIRD, SECOND, SECOND]})
+        self.assertEqual(updated["names"], {SECOND: self.catalog[SECOND], THIRD: self.catalog[THIRD]})
+        for key in ("write", "edit", "move"):
+            self.assertEqual(updated[key], sorted([SECOND, THIRD]))
+        self.assertNotEqual(updated["policy"], previous["policy"])
+        self.assertTrue(updated[app.OPT_SHOW_EDITOR])
+        self.assertTrue(updated[app.OPT_SHOW_NATIVE_HISTORY])
+        self.assertEqual(self.entry.options, previous)  # HA owns persistence of the returned options.
+
+        self.entry.options = updated
+        self.assertEqual((await self.sync())[1]["selection"], sorted([SECOND, THIRD]))
+        self.assertNotIn(FIRST, self.bridge.writable)
+        self.assertNotIn(FIRST, self.bridge.editable)
+        self.assertNotIn(FIRST, self.bridge.movable)
+
+    async def test_sync_selection_empty_removes_all_permissions_and_commands(self):
+        self.setup_ready()
+        pending = await self.wait_request()
+        self.entry.options = await self.list_options_flow().async_step_lists({"selected": []})
+        self.assertEqual(self.entry.options["names"], {})
+        for key in ("write", "edit", "move"):
+            self.assertEqual(self.entry.options[key], [])
+        _, reply = await self.sync()
+        self.assertEqual(reply["selection"], [])
+        for key in ("command", "edit_command", "move_command", "reopen_command"):
+            self.assertIsNone(reply[key])
+        with self.assertRaises(HAError):
+            await pending
+
+    async def test_sync_selection_rejects_unknown_or_over_limit_and_cannot_save_offline(self):
+        self.setup_ready()
+        flow = self.list_options_flow()
+        self.assertEqual((await flow.async_step_lists())["reason"], "mac_offline")
+        self.catalog.update({f"{i:064x}": f"List {i}" for i in range(11)})
+        await self.sync()
+        before = deepcopy(self.entry.options)
+        for invalid in (["d" * 64], list(self.catalog)[:11]):
+            with self.subTest(invalid=invalid):
+                self.assertEqual((await flow.async_step_lists({"selected": invalid}))["errors"],
+                                 {"base": "invalid_selection"})
+                self.assertEqual(self.entry.options, before)
+        at_limit = await flow.async_step_lists({"selected": list(self.catalog)[:10]})
+        self.assertEqual(len(at_limit["names"]), 10)
 
     async def test_sidebar_lifecycle_is_admin_only_and_does_not_reload_sync(self):
         self.setup_ready()

@@ -1,8 +1,8 @@
 # Mac iCloud Reminders Bridge for Home Assistant
 
-用 Siri 或 iPhone 新增原生「提醒事項」，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；可以逐張清單授權喺 HA 勾完成，亦可以另外授權喺 HA 原生「Edit item」改標題、日期及時間，再寫回 iPhone。由 0.4.0 起，可以另行授權將現有提醒直接移去另一張 iCloud 清單。**iCloud Reminders** 側欄可以瀏覽清單、勾完成同編輯提醒，唔使經開發人員工具先搬到。
+用 Siri 或 iPhone 新增原生「提醒事項」，透過一部長開嘅 Mac 將指定 iCloud 清單同步到 Home Assistant（HA）。每張選中清單會建立一個 `todo.*` 實體；由 0.6.2 起，揀清單並提交就同時授權喺 HA 勾完成／取消完成、改標題／日期／時間，同埋喺已選清單之間搬提醒，再寫回 iPhone。**iCloud Reminders** 側欄可以瀏覽清單、勾完成同編輯提醒，唔使經開發人員工具先搬到。
 
-**測試版**：Marketplace 安裝最低要求係 HA Core `2026.11.3`，Mac 端設計目標係 macOS Monterey `12.7.2`。0.4.0 嘅 HA 移動動作已於 macOS 12.7.2 環境驗收；0.6.0 嘅側欄完成紀錄同重新開啟已由用戶喺 macOS 12.7.2 同 HA/iPhone 驗收；0.6.1 嘅原生 To-do 完成紀錄仍待同一環境驗收。建議先用 `Mac test` 清單試，唔好即刻轉走正式通知。
+**測試版**：Marketplace 安裝最低要求係 HA Core `2026.11.3`，Mac 端設計目標係 macOS Monterey `12.7.2`。0.4.0 嘅 HA 移動動作已於 macOS 12.7.2 環境驗收；0.6.0 嘅側欄完成紀錄同重新開啟已由用戶喺 macOS 12.7.2 同 HA/iPhone 驗收；0.6.1 嘅原生 To-do 完成紀錄已由用戶測試通過；0.6.2 嘅單欄設定待 HA 實機驗收。建議先用 `Mac test` 清單試，唔好即刻轉走正式通知。
 
 ## 快速安裝：Home Assistant Marketplace
 
@@ -28,13 +28,13 @@
 
 ## 已安裝舊版：保留配對升級
 
-如果已經用緊 0.6.0 Mac bridge，升級至 **0.6.1** 只需更新 HA 整合同重啟 HA Core；唔使更新 Mac、重新配對或改 Node-RED。
+如果已經用緊 0.6.0 Mac bridge，升級至 **0.6.2** 只需更新 HA 整合同重啟 HA Core；唔使更新 Mac、重新配對或改 Node-RED。用 HACS 安裝可喺整合頁揀 **Redownload → v0.6.2**。只升級唔會更改現有清單權限；喺新畫面按 **Submit** 先會套用三組權限。
 
 **要用最近 30 日完成紀錄同重新開啟，HA 同 Mac 兩邊都要升級。** 先更新 HA，再更新 Mac。只更新一邊時會繼續用舊版同步格式，唔會啟用新紀錄。
 
 1. **HA**：先備份，經 **設定 → 更新** 更新整合，再重啟 HA Core。手動安裝嘅用戶改為由新版 ZIP 更新 `custom_components/mac_reminders_bridge/`。Marketplace 顯示嘅下載版本可能係短 commit ID。
 2. **Mac**：下載新版 GitHub ZIP，喺 Mac 解壓。用原來已配對嘅 macOS 用戶開 Terminal，`cd` 入新版資料夾，先執行 `/bin/bash Install-Bridge.sh --self-test`，見到 `PASS` 再執行 `/bin/bash Install-Bridge.sh --upgrade`。升級會再次編譯、自檢、備份舊 App，再換新 App；如 macOS 再問權限，請允許「提醒事項」。**唔好先卸載，唔需要重新配對，亦唔需要再貼 webhook。**
-3. **HA**：等橋接重新同步，再入整合嘅 **設定 → Select iCloud lists and write permissions**。保留原有勾完成權限；喺 **Allow editing title, date and time for these selected lists** 先只揀 `Mac test`。原有嘅完成及編輯設定會保留。移動係獨立權限，未設定過就預設關閉；如果 Mac 仲未支援移動，先跟第 2 步升級。舊 Mac 程式仍可用本身支援嘅功能，唔會接收到移動指令。
+3. **HA**：等橋接重新同步。要改清單就入整合嘅 **設定 → Select iCloud lists**。提交時會將全部揀中嘅清單設為可寫回；想保留現有唯讀或部分權限，就唔好喺新畫面重新提交。舊 Mac 程式仍然只會收到佢本身支援嘅指令。
 
 如要退回舊 Mac App，用升級完印出嘅 `/bin/bash Install-Bridge.sh --rollback backup.ID`（將 `backup.ID` 換成該次實際名稱）。HA 可以同舊 Mac 繼續同步及勾完成，唔一定要一齊回退。退回程式唔會撤銷已寫入 iCloud 嘅修改。
 
@@ -43,7 +43,7 @@
 1. **HA**：去 **設定 → 裝置與服務 → 新增整合 → Mac iCloud Reminders Bridge**，輸入 Mac 可達嘅 **HA** 內網網址（例如 `http://192.168.1.10:8123`，唔係 Mac IP；亦支援 Mac 信任嘅 HTTPS）。唔需要 SSH，亦唔使開入站 Mac port。
 2. **Mac**：喺 GitHub repo 揀 **Code → Download ZIP**，喺 Mac 解壓。將 `Install-Bridge.sh` 同 `Bridge.swift` 保持喺同一個資料夾（需要包含 Swift 嘅 Command Line Tools）。喺已登入桌面嘅 Terminal 用 `cd` 入解壓後嘅資料夾，再執行 `/bin/bash Install-Bridge.sh`。如有提示，允許存取「提醒事項」。想先離線編譯及檢查，可先跑 `/bin/bash Install-Bridge.sh --self-test`。如果 Mac 冇任何可識別嘅 iCloud 清單，安裝會停喺配對之前。
 3. **HA 整合 → 設定 → Pair this Mac for the first time**，複製畫面顯示嘅整行（包括 `#` 後面），貼入 Mac 安裝提示，按 Enter。唔好將連結打開或貼入聊天、截圖、GitHub；輸入隱藏。連結 10 分鐘內或首次成功交換後失效，HA 重啟亦會令未使用嘅連結失效。Mac 留下一個獨立登入代理；同一用戶登入後會自啟。**Mac 停喺登入畫面唔會跑。** 唔需要修改 FileVault 或自動登入。
-4. **返 HA → 設定 → Select iCloud lists and write permissions**。第一欄揀要同步嘅清單；第二欄授權勾完成，第三欄授權標題／日期／時間編輯。第四欄授權跨清單移動。三個權限欄都留空就係唯讀。存檔時只重載呢個整合，唔使再重啟整部 HA。返「待辦事項」確認 `iCloud - …` 清單同內容。之後加／取消清單喺同一個畫面，唔使返 Mac 配對。
+4. **返 HA → 設定 → Select iCloud lists**。喺唯一一欄 **Sync these lists to HA** 揀要同步嘅清單，再按 **Submit**。所有已選清單一併授權勾完成／取消完成、編輯同互相移動，唔再提供獨立權限或唯讀選項。取消揀選就停止同步及寫回，唔會刪除 iCloud 資料；留空就停晒所有清單。存檔只重載呢個整合，唔使重啟 HA 或返 Mac 配對。
 
 ## HA 原生「Edit item」：第一階段
 
@@ -53,7 +53,7 @@
 
 ## 跨清單移動（0.4.0）
 
-1. 喺整合設定 **Select iCloud lists and write permissions**，揀 `Mac test` 同 `Mac move test` 做同步，並喺 **Allow moving reminders into or out of these selected lists** 同時勾兩張清單。勾完成及編輯權限毋須改動。存檔後等兩張清單重新同步；如果原本開住嘅 To-do 頁冇自動更新，刷新嗰頁一次。
+1. 喺整合設定 **Select iCloud lists**，揀 `Mac test` 同 `Mac move test` 再提交，兩張清單就有移動權限。留意提交同時授權所有已選清單嘅其他寫回操作。等兩張清單重新同步；如果原本開住嘅 To-do 頁冇自動更新，刷新嗰頁一次。
 2. 用 HA 管理員帳戶入 **開發人員工具 → 動作**，揀 **Move reminder to another iCloud list**（`mac_reminders_bridge.move_reminder`）。喺 **Source list** 揀提醒目前所在清單，**Destination list** 揀另一張；**Reminder title or UID** 輸入 `HA move probe`。如果名稱喺來源清單唔唯一，用 `todo.get_items` 查 UID，唔會估係邊一項。
 3. 執行一次，等動作完成。核對來源冇咗嗰項、目標只得一份，Mac 同 iPhone 嘅時間及鬧鐘保持不變。假如逾時或者未確認，先睇兩邊清單，**唔好即刻重試**；Mac 可能已儲存但 HA 收唔到確認。
 
@@ -63,7 +63,7 @@
 
 由 **0.5.2** 起，側欄預設關閉。以 HA 管理員登入，去 **設定 → 裝置與服務 → Mac iCloud Reminders Bridge → 設定 → iCloud Reminders sidebar**，打開 **Show iCloud Reminders in the sidebar** 再儲存。新裝或者由 0.5.1 或更舊版本更新都要開一次；之後會記住選擇。
 
-改呢個開關唔使重啟 Core 或等 Mac 上線。如果畫面未更新，刷新 HA 頁面一次。關閉只收起側欄；原生「待辦事項」、背景同步、清單權限、移動動作同自動化都唔變。要停某張清單嘅資料同步，請另外去 **Select iCloud lists and write permissions** 取消揀選。
+改呢個開關唔使重啟 Core 或等 Mac 上線。如果畫面未更新，刷新 HA 頁面一次。關閉只收起側欄；原生「待辦事項」、背景同步、清單權限、移動動作同自動化都唔變。要停某張清單嘅資料同步，請另外去 **Select iCloud lists** 取消揀選。
 
 - 以 HA 管理員登入，喺側欄開 **iCloud Reminders**。左邊列出整合設定已揀同步嘅 iCloud 清單同未完成數量；揀一張，右邊顯示內容。手機畫面會將清單放喺內容上面。
 - 提醒名稱下面顯示到期日期／時間；過期用紅色，冇到期日期就唔顯示。時間沿用瀏覽器時區，只得日期嘅提醒唔會顯示午夜時間。
