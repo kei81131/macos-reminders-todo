@@ -67,6 +67,7 @@ private struct Row: Encodable {
     let recurring: Bool
     let due: String?
     let alarm: Int64?
+    let repeat_next_ms: Int64?
 }
 private struct Ack: Encodable {
     let id: String; let saved: Bool; let moved_uid: String?; let completed_uid: String?
@@ -121,6 +122,15 @@ private struct MoveCommand: Decodable {
         destination = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .destination)
     }
 }
+private struct RepeatCommand: Decodable {
+    let request: Command
+    let next_ms: Int64
+    enum CodingKeys: String, CodingKey { case next_ms }
+    init(from decoder: Decoder) throws {
+        request = try Command(from: decoder)
+        next_ms = try decoder.container(keyedBy: CodingKeys.self).decode(Int64.self, forKey: .next_ms)
+    }
+}
 private struct ReopenCommand: Decodable {
     let request: Command
     let completed_ms: Int64
@@ -132,9 +142,44 @@ private struct ReopenCommand: Decodable {
 }
 private struct Reply: Decodable {
     let reopen_command: ReopenCommand?
+    let repeat_command: RepeatCommand?
     let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
     let history_v1: Bool?
     let command: Command?; let edit_command: EditCommand?; let move_command: MoveCommand?
+}
+
+private struct DailySchedule {
+    enum Alarm: Equatable { case none, relative(TimeInterval), absoluteOffset(TimeInterval) }
+    let due: Date
+    let next: Date
+    let zone: TimeZone
+    let alarm: Alarm
+
+    init?(_ item: EKReminder) {
+        guard !item.isCompleted, let rules = item.recurrenceRules, rules.count == 1,
+              let rule = rules.first, rule.frequency == .daily, rule.interval == 1, rule.recurrenceEnd == nil,
+              rule.daysOfTheWeek?.isEmpty != false, rule.daysOfTheMonth?.isEmpty != false,
+              rule.daysOfTheYear?.isEmpty != false, rule.weeksOfTheYear?.isEmpty != false,
+              rule.monthsOfTheYear?.isEmpty != false, rule.setPositions?.isEmpty != false,
+              let parts = item.dueDateComponents, let y = parts.year, (1970...9998).contains(y),
+              parts.month != nil, parts.day != nil, let hour = parts.hour, let minute = parts.minute,
+              (parts.nanosecond ?? 0) == 0 else { return nil }
+        var cal = parts.calendar ?? Calendar(identifier: .gregorian)
+        guard cal.identifier == .gregorian else { return nil }
+        cal.timeZone = parts.timeZone ?? .current
+        guard let due = cal.date(from: parts), let next = cal.date(byAdding: .day, value: 1, to: due),
+              cal.component(.hour, from: due) == hour, cal.component(.minute, from: due) == minute,
+                due.timeIntervalSince1970 >= 0,
+              cal.component(.hour, from: next) == hour, cal.component(.minute, from: next) == minute else { return nil }
+        let alarms = item.alarms ?? []
+        guard alarms.count <= 1 else { return nil }
+        if let first = alarms.first {
+            guard first.structuredLocation == nil else { return nil }
+            if let absolute = first.absoluteDate { self.alarm = .absoluteOffset(absolute.timeIntervalSince(due)) }
+            else { self.alarm = .relative(first.relativeOffset) }
+        } else { self.alarm = .none }
+        self.due = due; self.next = next; self.zone = cal.timeZone
+    }
 }
 
 private struct MoveSchedule: Equatable {
@@ -276,25 +321,34 @@ private final class Pilot {
         return cal.date(from: c).map { iso.string(from: $0) }
     }
 
+    private var repeatAttempts: [String: Date] = [:]
+
     private func row(_ item: EKReminder) -> Row {
         let uid = hash(item.calendarItemIdentifier)
         let title = (item.title ?? "").unicodeScalars.prefix(180).map { String($0) }.joined()
         let revision = hash("\(uid)|\(item.calendar.calendarIdentifier)|\(item.isCompleted)|\(item.lastModifiedDate?.timeIntervalSinceReferenceDate ?? 0)")
         let alarm = (item.alarms ?? []).filter { $0.structuredLocation == nil }.compactMap { $0.absoluteDate }.min()
         let date = due(item)
-        let version = hash([revision, title, date ?? "", alarm.map { String(ms($0)) } ?? ""].joined(separator: "|"))
+        let daily = DailySchedule(item)
+        var provenance = [revision, title, date ?? "", alarm.map { String(ms($0)) } ?? ""]
+        if let daily = daily { provenance += ["daily", daily.zone.identifier, String(ms(daily.next)), String(describing: daily.alarm)] }
+        let version = hash(provenance.joined(separator: "|"))
         return Row(uid: uid, rev: version, title: title, done: item.isCompleted,
-                   recurring: item.hasRecurrenceRules, due: date, alarm: alarm.map { ms($0) })
+                   recurring: item.hasRecurrenceRules, due: date, alarm: alarm.map { ms($0) },
+                   repeat_next_ms: daily.map { ms($0.next) })
     }
 
-    private func fetch(_ lists: [EKCalendar], completedNear date: Date? = nil, then: @escaping ([EKReminder]?) -> Void) {
+    private func fetch(_ lists: [EKCalendar], completedNear date: Date? = nil, through end: Date? = nil,
+                       using alternate: EKEventStore? = nil,
+                       then: @escaping ([EKReminder]?) -> Void) {
+        let store = alternate ?? self.store
         let fetchID = UUID()
         activeFetch = fetchID
         let activeOnly = historyMode && date == nil
         let predicate: NSPredicate
         if let date = date {
             predicate = store.predicateForCompletedReminders(withCompletionDateStarting: date.addingTimeInterval(-1),
-                                                              ending: date.addingTimeInterval(1), calendars: lists)
+                                                              ending: end ?? date.addingTimeInterval(1), calendars: lists)
         } else if activeOnly {
             predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: lists)
         } else {
@@ -309,7 +363,7 @@ private final class Pilot {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
             guard self.activeFetch == fetchID else { return }
             self.activeFetch = nil
-            self.store.cancelFetchRequest(token)
+            store.cancelFetchRequest(token)
             then(nil)
         }
     }
@@ -396,7 +450,16 @@ private final class Pilot {
                 self.historyReady = !changed && newMode
                 if changed { self.historyDirty = true }
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
-                if !changed, newMode, let reopen = reply.reopen_command,
+                if let repeatCommand = reply.repeat_command {
+                    // Never fall through to the legacy completion path for a recurring command.
+                    if !changed, newMode, lists != nil, reply.reopen_command == nil, reply.command == nil,
+                       reply.edit_command == nil, reply.move_command == nil, self.selected.contains(repeatCommand.request.slot) {
+                        self.completeRepeat(config, repeatCommand)
+                    } else {
+                        if changed { self.again = true }
+                        self.finish(config)
+                    }
+                } else if !changed, newMode, let reopen = reply.reopen_command,
                    reply.command == nil, reply.edit_command == nil, reply.move_command == nil,
                    self.selected.contains(reopen.request.slot) {
                     self.reopen(config, reopen)
@@ -579,6 +642,70 @@ private final class Pilot {
         }
     }
 
+    private func completeRepeat(_ config: Pairing, _ operation: RepeatCommand) {
+        let command = operation.request
+        func report(_ proof: String? = nil) {
+            ack = Ack(id: command.id, saved: proof != nil, completed_uid: proof)
+            historyDirty = true
+            log(proof != nil ? "SAVED: daily occurrence and next schedule verified." :
+                "UNCONFIRMED: daily completion rejected or not verified; check Apple Reminders before retrying.")
+            again = true; finish(config)
+        }
+        guard historyMode, command.expires > ms(), command.expires <= ms() + 13_000,
+              EKEventStore.authorizationStatus(for: .reminder) == .authorized,
+              let list = calendars()?[command.slot], list.allowsContentModifications else { report(); return }
+        fetch([list]) { items in
+            guard command.expires > ms(), EKEventStore.authorizationStatus(for: .reminder) == .authorized,
+                  let current = self.calendars()?[command.slot], current.allowsContentModifications,
+                  current.calendarIdentifier == list.calendarIdentifier,
+                  let item = items?.first(where: { hash($0.calendarItemIdentifier) == command.uid }),
+                  item.calendar.calendarIdentifier == current.calendarIdentifier, let schedule = DailySchedule(item),
+                  self.row(item).rev == command.rev, ms(schedule.next) == operation.next_ms else { report(); return }
+            let started = Date()
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = schedule.zone
+            guard calendar.isDate(schedule.due, inSameDayAs: started),
+                  let dayEnd = calendar.dateInterval(of: .day, for: started)?.end else { report(); return }
+            // If EventKit hasn't exposed a write yet, don't save this same occurrence again.
+            let attempt = "\(command.slot)|\(command.uid)|\(ms(schedule.due))"
+            self.repeatAttempts = self.repeatAttempts.filter { $0.value > started }
+            guard self.repeatAttempts[attempt] == nil, self.repeatAttempts.count < 1000 else { report(); return }
+            self.repeatAttempts[attempt] = dayEnd
+            let title = item.title ?? ""
+            let oldDue = self.due(item)
+            item.isCompleted = true
+            do { try self.store.save(item, commit: true) }
+            catch { self.store.reset(); report(); return }
+
+            // Reread with a fresh store, rather than assuming the object returned by save is the next occurrence.
+            func verify() {
+                let fresh = EKEventStore()
+                guard let freshList = fresh.calendar(withIdentifier: current.calendarIdentifier) else { report(); return }
+                func retry() {
+                    guard ms() + 350 < command.expires else { report(); return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { verify() }
+                }
+                self.fetch([freshList], using: fresh) { after in
+                    guard let next = after?.first(where: { hash($0.calendarItemIdentifier) == command.uid }),
+                          next.calendar.calendarIdentifier == freshList.calendarIdentifier,
+                          (next.title ?? "") == title, let observed = DailySchedule(next),
+                          observed.due == schedule.next, observed.zone == schedule.zone,
+                          observed.alarm == schedule.alarm else { retry(); return }
+                    self.fetch([freshList], completedNear: started, through: Date().addingTimeInterval(1), using: fresh) { completed in
+                        let proof = (completed ?? []).filter {
+                            $0.isCompleted && $0.calendar.calendarIdentifier == freshList.calendarIdentifier &&
+                            ($0.title ?? "") == title && self.due($0) == oldDue &&
+                            hash($0.calendarItemIdentifier) != command.uid
+                        }
+                        guard proof.count == 1, let record = proof.first else { retry(); return }
+                        report(hash(record.calendarItemIdentifier))
+                    }
+                }
+            }
+            verify()
+        }
+    }
+
     private func write(_ config: Pairing, _ command: Command, changes: EditChanges? = nil) {
         func report(_ saved: Bool, completedUID: String? = nil) {
             ack = Ack(id: command.id, saved: saved, completed_uid: completedUID)
@@ -738,7 +865,19 @@ if args.count == 2 && args[1] == "--self-test" {
           completedAck?["completed_uid"] as? String == demo, completedAck?["moved_uid"] == nil,
           history?["last"] as? Bool == true, encodedRows?.first?["completed_ms"] as? Int == 55,
           encodedRows?.first?["title"] as? String == "完成" else { exit(1) }
-    print("PASS: offline encryption, webhook, date, alarm, move, history and reopen protocol validation"); exit(0)
+    let repeatJSON = #"{"rid":"test","paired":true,"history_v1":true,"repeat_command":{"id":"test","slot":"from","uid":"item","rev":"revision","expires":100,"next_ms":86401000}}"#
+    let repeatReply = try? JSONDecoder().decode(Reply.self, from: Data(repeatJSON.utf8))
+    let sampleStore = EKEventStore()
+    let sample = EKReminder(eventStore: sampleStore)
+    sample.dueDateComponents = DueUpdate.parse("2028-02-29T13:00:00Z", timeZone: hk)?.components
+    sample.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .daily, interval: 1, end: nil)]
+    sample.alarms = [EKAlarm(relativeOffset: -60)]
+    guard repeatReply?.repeat_command?.request.uid == "item", repeatReply?.repeat_command?.next_ms == 86_401_000,
+          repeatReply?.command == nil, moveReply?.repeat_command == nil,
+          DailySchedule(sample).map({ $0.next.timeIntervalSince($0.due) == 86_400 && $0.alarm == .relative(-60) }) == true else { exit(1) }
+    sample.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, end: nil)]
+    guard DailySchedule(sample) == nil else { exit(1) }
+    print("PASS: offline encryption, webhook, date, alarm, move, history, reopen and daily recurrence validation"); exit(0)
 }
 private let pilot = Pilot()
 private let nsapp = NSApplication.shared

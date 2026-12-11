@@ -23,7 +23,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
 from .protocol import (COMMAND_MS, FRESH_MS, HISTORY_DAYS_MS, HISTORY_TTL, MAX_BOX, MAX_ITEMS, PAIR,
-                       REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, seal, unseal, valid_ack, valid_id,
+                       REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, occurrence_uid, repeat_completion_matches,
+                       seal, unseal, valid_ack, valid_id,
                        validate_catalog, validate_header, validate_history, validate_lists)
 
 DOMAIN = "mac_reminders_bridge"
@@ -183,6 +184,9 @@ class Bridge:
     async def complete(self, slot, uid):
         await self._write(slot, uid)
 
+    async def complete_occurrence(self, slot, uid, displayed_uid):
+        await self._write(slot, uid, displayed_uid=displayed_uid)
+
     async def reopen(self, slot, uid, rev, *, from_native=False):
         await self._write(slot, uid, reopen_rev=rev, from_native=from_native)
 
@@ -211,6 +215,9 @@ class Bridge:
                     and slot in self.lists and destination in self.lists)
         if operation == "edit":
             return slot in self.editable and self.edit_v1
+        if operation == "complete_repeat":
+            return (slot in self.writable and slot in self.selection and slot in self.lists
+                    and self.history_scope == (self.sid, self.policy))
         if operation == "reopen":
             return (slot in self.writable and slot in self.selection and slot in self.lists
                     and self.history_scope == (self.sid, self.policy)
@@ -223,9 +230,11 @@ class Bridge:
             return None
         return next((row for row in self.history_view(slot)["items"] if row["uid"] == uid), None)
 
-    async def _write(self, slot, uid, changes=None, *, destination=None, reopen_rev=None, from_native=False):
+    async def _write(self, slot, uid, changes=None, *, destination=None, reopen_rev=None, from_native=False, displayed_uid=None):
         operation = ("reopen" if reopen_rev is not None else "move" if destination is not None
                      else "edit" if changes is not None else "complete")
+        if displayed_uid is not None:
+            operation = "complete_repeat"
         allowed = self._write_allowed(operation, slot, destination, from_native=from_native)
         self.refresh_availability()
         if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
@@ -237,7 +246,10 @@ class Bridge:
                 raise HomeAssistantError("Cannot reopen this reminder: stale history, recurring reminder, or 100 active items. Check Apple Reminders.")
         else:
             item = self.lists.get(slot, {}).get(uid)
-            if item is None or item["recurring"] or (operation != "complete" and item["done"]):
+            if operation == "complete_repeat":
+                if item is None or "repeat_next_ms" not in item or occurrence_uid(item) != displayed_uid:
+                    raise HomeAssistantError("Only supported daily occurrences can be completed. Refresh HA or use Apple Reminders.")
+            elif item is None or item["recurring"] or (operation != "complete" and item["done"]):
                 raise HomeAssistantError(f"Cannot {operation} this reminder from HA. Use Apple Reminders.")
             if item["done"]:
                 return
@@ -245,7 +257,9 @@ class Bridge:
             raise HomeAssistantError("Another reminder change is in progress. Please wait.")
         future = asyncio.get_running_loop().create_future()
         cmd = {"id": uuid.uuid4().hex, "slot": slot, "uid": uid, "rev": item["rev"], "expires": now_ms() + COMMAND_MS}
-        if operation == "edit":
+        if operation == "complete_repeat":
+            cmd["next_ms"] = item["repeat_next_ms"]
+        elif operation == "edit":
             cmd["changes"] = changes
         elif operation == "move":
             cmd["destination"] = destination
@@ -339,7 +353,7 @@ class Bridge:
         self.last, self.sid, self.catalog = ts, data["sid"], catalog
         self.received = time.monotonic() - max(0, now - ts) / 1000
         self.online = True
-        command = edit_command = move_command = reopen_command = None
+        command = edit_command = move_command = reopen_command = repeat_command = None
         changed = False
         if items is not None:
             latest = {slot: {row["uid"]: row for row in rows} for slot, rows in items.items()}
@@ -386,6 +400,10 @@ class Bridge:
                         confirmed = edit_matches(current, cmd["changes"], pending["before"])
                     elif operation == "reopen":
                         confirmed = current and not current["done"] and not current["recurring"]
+                    elif operation == "complete_repeat":
+                        proof = ack.get("completed_uid")
+                        confirmed = (now < cmd["expires"] + 3_000 and proof not in self.lists[slot]
+                                     and repeat_completion_matches(current, pending["before"], proof))
                     elif self.history_scope is not None:
                         confirmed = current is None and ack.get("completed_uid") == cmd["uid"]
                     else:
@@ -394,7 +412,10 @@ class Bridge:
                 elif (items is not None and not pending["sent"]
                       and (data.get("history_capable_v1") is not True or self.history_scope is not None)):
                     candidate = self._reopen_candidate(slot, cmd["uid"]) if operation == "reopen" else current
-                    if (now >= cmd["expires"] or not candidate or candidate["recurring"]
+                    repeat_changed = operation == "complete_repeat" and (
+                        not candidate or candidate.get("repeat_next_ms") != cmd["next_ms"])
+                    if (now >= cmd["expires"] or not candidate or repeat_changed
+                        or (operation != "complete_repeat" and candidate["recurring"])
                         or candidate["rev"] != cmd["rev"]
                         or (operation in ("move", "edit") and candidate["done"])
                         or (operation == "move" and len(self.lists[destination]) >= MAX_ITEMS)):
@@ -410,11 +431,13 @@ class Bridge:
                             edit_command = cmd
                         elif operation == "reopen":
                             reopen_command = cmd
+                        elif operation == "complete_repeat":
+                            repeat_command = cmd
                         else:
                             command = cmd
         return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True,
             "selection": sorted(selected), "policy": self.policy, "history_v1": True, "command": command,
-            "edit_command": edit_command, "move_command": move_command, "reopen_command": reopen_command}))
+            "edit_command": edit_command, "move_command": move_command, "reopen_command": reopen_command, "repeat_command": repeat_command}))
 
 
 def _editor_list(hass, entity_id):

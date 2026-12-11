@@ -76,7 +76,9 @@ window.hass = {
     if (window.failure) throw new Error('Mac did not confirm. Check Apple Reminders.');
     if (args[2].status === 'completed') {
       const id = args[3].entity_id;
-      rows[id].find(row => row.uid === args[2].item).status = 'completed';
+      const row = rows[id].find(row => row.uid === args[2].item);
+      if (window.nextOccurrence) Object.assign(row, window.nextOccurrence);
+      else row.status = 'completed';
       pushItems(id);
     }
     if (args[1] === 'move_reminder') {
@@ -266,6 +268,18 @@ test("round completion writes only UID and status once; removes reminder after s
   await page.getByText("已標記完成。", { exact: true }).waitFor();
   assert.equal(await page.locator(".reminder").count(), 0);
   assert.equal(await listButton(page, source).locator(".list-count").textContent(), "0");
+  assert.deepEqual(await getCalls(page), [["todo", "update_item", { item: "old-uid", status: "completed" }, { entity_id: source }]]);
+});
+
+test("daily completion refreshes the row to a new occurrence without submitting it", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  await page.evaluate(() => {
+    window.nextOccurrence = { uid: "next-occurrence", due: "2026-12-12T06:00:00Z" };
+  });
+  await page.locator('.complete[data-uid="old-uid"]').click();
+  await page.locator('.complete[data-uid="next-occurrence"]').waitFor();
+  assert.equal(await page.locator('.complete[data-uid="old-uid"]').count(), 0);
+  assert.equal(await listButton(page, source).locator(".list-count").textContent(), "1");
   assert.deepEqual(await getCalls(page), [["todo", "update_item", { item: "old-uid", status: "completed" }, { entity_id: source }]]);
 });
 

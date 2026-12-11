@@ -788,6 +788,95 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(HAError):
                         await task
 
+    def daily_item(self):
+        return {**self.item, "recurring": True, "due": "2026-12-11T06:00:00Z",
+                "repeat_next_ms": int(datetime(2026, 12, 12, 6, tzinfo=timezone.utc).timestamp()) * 1000}
+
+    async def test_daily_completion_uses_occurrence_uid_and_dedicated_verified_ack(self):
+        self.item = self.daily_item()
+        await self.start_history()
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        displayed = replace(entity._attr_todo_items[0], status=Status.COMPLETED)
+        self.assertNotEqual(displayed.uid, UID)
+        request = asyncio.create_task(entity.async_update_todo_item(displayed))
+        await asyncio.sleep(0)
+        reply = (await self.sync(history_v1=True))[1]
+        cmd = reply["repeat_command"]
+        self.assertEqual((cmd["uid"], cmd["rev"], cmd["next_ms"]), (UID, self.item["rev"], self.item["repeat_next_ms"]))
+        self.assertIsNone(reply["command"])
+        self.assertIsNone((await self.sync(history_v1=True))[1]["repeat_command"])
+        ack = {"id": cmd["id"], "saved": True, "completed_uid": "9" * 64}
+        await self.catalog_only(history_v1=True, policy="test-policy", ack=ack)
+        self.assertFalse(request.done())
+        next_row = {**self.item, "due": "2026-12-12T14:00:00+08:00", "rev": "5" * 64,
+                    "repeat_next_ms": self.item["repeat_next_ms"] + 86_400_000}
+        await self.sync(history_v1=True, lists={FIRST: [next_row], SECOND: []}, ack=ack)
+        await request
+        entity._refresh()
+        next_item = entity._attr_todo_items[0]
+        self.assertEqual(next_item.status, Status.NEEDS_ACTION)
+        self.assertNotEqual(next_item.uid, displayed.uid)
+        for stale in (displayed, replace(displayed, uid=UID)):
+            with self.assertRaises(HAError):
+                await entity.async_update_todo_item(stale)
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_daily_completion_fails_closed_on_missing_capability_stale_revision_or_bad_confirmation(self):
+        for case in ("old_mac", "revoked", "new_session", "stale", "expired", "no_proof", "old_uid", "active_proof",
+                     "save_failed", "no_next", "wrong_next", "unconfirmed_rule"):
+            with self.subTest(case=case):
+                self.item = self.daily_item()
+                await self.start_history()
+                entity = PilotTodo(self.bridge, FIRST, "Test")
+                request = asyncio.create_task(entity.async_update_todo_item(replace(entity._attr_todo_items[0], status=Status.COMPLETED)))
+                await asyncio.sleep(0)
+                if case in ("old_mac", "stale", "revoked", "new_session", "expired"):
+                    candidate = dict(self.item)
+                    if case == "old_mac":
+                        candidate.pop("repeat_next_ms")
+                    elif case == "stale":
+                        candidate["rev"] = "5" * 64
+                    elif case == "revoked":
+                        self.entry.options["write"] = []
+                    scope = {"sid": "3" * 32} if case == "new_session" else {}
+                    if case == "expired":
+                        self.bridge.pending["command"]["expires"] = app.now_ms() - 1
+                    reply = (await self.sync(history_v1=True, lists={FIRST: [candidate], SECOND: []}, **scope))[1]
+                    self.assertIsNone(reply["repeat_command"])
+                    self.assertIsNone(reply["command"])
+                else:
+                    cmd = (await self.sync(history_v1=True))[1]["repeat_command"]
+                    ack = {"id": cmd["id"], "saved": case != "save_failed"}
+                    if case not in ("no_proof", "save_failed"):
+                        ack["completed_uid"] = UID if case == "old_uid" else "9" * 64
+                    day = "13" if case == "wrong_next" else "12"
+                    candidate = {**self.item, "rev": "5" * 64, "due": f"2026-12-{day}T06:00:00Z",
+                                 "repeat_next_ms": self.item["repeat_next_ms"] + 2 * 86_400_000}
+                    if case == "unconfirmed_rule":
+                        candidate.pop("repeat_next_ms")
+                    active = [] if case == "no_next" else [candidate]
+                    if case == "active_proof":
+                        active.append({**self.item, "uid": ack["completed_uid"]})
+                    await self.sync(history_v1=True, lists={FIRST: active, SECOND: []}, ack=ack)
+                with self.assertRaises(HAError):
+                    await request
+                self.assertIsNone(self.bridge.pending)
+
+    async def test_daily_metadata_validation_and_recurring_edits_still_blocked(self):
+        self.item = self.daily_item()
+        await self.start_history()
+        for patch in ({"recurring": False}, {"done": True}, {"due": "2026-12-11"}, {"due": None},
+                      {"repeat_next_ms": None}, {"repeat_next_ms": 1}, {"repeat_next_ms": self.item["repeat_next_ms"] + 1}):
+            row = {**self.item, **patch}
+            self.assertEqual((await self.sync(history_v1=True, lists={FIRST: [row], SECOND: []}))[0], 400)
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        item = entity._attr_todo_items[0]
+        with self.assertRaises(HAError):
+            await entity.async_update_todo_item(replace(item, summary="Different"))
+        with self.assertRaises(HAError):
+            await self.bridge.complete(FIRST, UID)  # never fall back to the legacy path
+        self.assertIsNone(self.bridge.pending)
+
     async def test_reopen_uses_current_history_and_needs_save_ack_and_active_item(self):
         for case in ("confirmed", "no_active", "save_failed", "revoked"):
             with self.subTest(case=case):

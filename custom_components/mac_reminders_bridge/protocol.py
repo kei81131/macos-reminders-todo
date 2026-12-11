@@ -1,6 +1,7 @@
 """Shared wire rules for the local encrypted pilot. No HA imports."""
 import base64
 from datetime import UTC, date, datetime
+from hashlib import sha256
 import hmac
 import json
 import os
@@ -75,6 +76,21 @@ def same_due(a, b):
     return a == b
 
 
+def occurrence_uid(row):
+    """Bind HA clicks to the displayed occurrence, not Apple's reusable series UID."""
+    if "repeat_next_ms" not in row:
+        return row["uid"]
+    due = parse_due(row["due"]).astimezone(UTC).isoformat()
+    return sha256(f"daily-occurrence:{row['uid']}:{due}".encode()).hexdigest()
+
+
+def repeat_completion_matches(row, before, completed_uid):
+    if (not row or row["done"] or "repeat_next_ms" not in row or row["rev"] == before["rev"]
+        or row["title"] != before["title"] or not valid_id(completed_uid) or completed_uid == before["uid"]):
+        return False
+    return int(parse_due(row["due"]).timestamp()) * 1_000 == before["repeat_next_ms"]
+
+
 def edit_matches(row, changes, before):
     if not row or row["done"] or row["recurring"] or row["title"] != changes.get("title", before["title"]):
         return False
@@ -133,7 +149,13 @@ def validate_lists(value, allowed):
                 or not isinstance(title, str) or len(title) > 180 or type(done) is not bool
                 or type(recur) is not bool or (alarm is not None and (type(alarm) is not int or not 0 <= alarm < 253402300799000))):
                 raise ValueError("item fields")
-            parse_due(item.get("due"))
+            due = parse_due(item.get("due"))
+            if "repeat_next_ms" in item:
+                next_ms = item["repeat_next_ms"]
+                if (not recur or done or not isinstance(due, datetime) or due.microsecond
+                    or type(next_ms) is not int or next_ms % 1_000 != 0
+                    or not 0 <= int(due.timestamp()) * 1_000 < next_ms < 253402300799000):
+                    raise ValueError("daily recurrence")
             ids.add(uid)
     return value
 

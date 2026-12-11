@@ -7,7 +7,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import SIGNAL
-from .protocol import editable_due, parse_due, same_due
+from .protocol import editable_due, occurrence_uid, parse_due, same_due
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -44,7 +44,7 @@ class PilotTodo(TodoListEntity):
             "mac_reminders_complete": self.slot in self.bridge.writable,
             "mac_reminders_move": self.bridge.move_v1 and self.slot in self.bridge.movable,
         }
-        self._attr_todo_items = [TodoItem(uid=item["uid"], summary=item["title"], due=parse_due(item.get("due")),
+        self._attr_todo_items = [TodoItem(uid=occurrence_uid(item), summary=item["title"], due=parse_due(item.get("due")),
             status=TodoItemStatus.COMPLETED if item["done"] else TodoItemStatus.NEEDS_ACTION)
             for item in self.bridge.lists.get(self.slot, {}).values()]
         if self._attr_available and self.slot in self.bridge.selection and self.bridge.show_native_history:
@@ -65,7 +65,13 @@ class PilotTodo(TodoListEntity):
         self.async_write_ha_state()
 
     async def async_update_todo_item(self, item):
-        current = self.bridge.lists.get(self.slot, {}).get(item.uid)
+        rows = self.bridge.lists.get(self.slot, {})
+        current = rows.get(item.uid)
+        if current is not None and occurrence_uid(current) != item.uid:
+            current = None
+        if current is None:
+            current = next((row for row in rows.values() if "repeat_next_ms" in row
+                            and occurrence_uid(row) == item.uid), None)
         if item.status not in (TodoItemStatus.NEEDS_ACTION, TodoItemStatus.COMPLETED) or item.description is not None:
             raise ServiceValidationError("Unsupported reminder change. Use Apple Reminders.")
         if current is None and self.bridge.show_native_history and self.slot in self.bridge.selection:
@@ -101,6 +107,9 @@ class PilotTodo(TodoListEntity):
         elif complete and not current["done"]:
             if self.slot not in self.bridge.writable:
                 raise ServiceValidationError("Completion is not allowed for this list.")
-            await self.bridge.complete(self.slot, item.uid)
+            if current["recurring"]:
+                await self.bridge.complete_occurrence(self.slot, current["uid"], item.uid)
+            else:
+                await self.bridge.complete(self.slot, item.uid)
         elif not complete and current["done"]:
             raise ServiceValidationError("Reopening reminders is not supported. Use Apple Reminders.")
