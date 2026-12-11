@@ -10,6 +10,8 @@ private let requestAAD = Data("mac-reminders-bridge/v2/request".utf8)
 private let responseAAD = Data("mac-reminders-bridge/v2/response".utf8)
 private let pairAAD = Data("mac-reminders-bridge/v2/enroll".utf8)
 private let maxBox = 350_000
+private let historyPageSize = 50, historyLimit = 1000
+private let historyWindow: TimeInterval = 30 * 24 * 60 * 60
 
 private func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
 private func hash(_ text: String) -> String { hex(Data(SHA256.hash(data: Data(text.utf8)))) }
@@ -67,12 +69,27 @@ private struct Row: Encodable {
     let alarm: Int64?
 }
 private struct Ack: Encodable {
-    let id: String; let saved: Bool; let moved_uid: String?
-    init(id: String, saved: Bool, moved_uid: String? = nil) {
-        self.id = id; self.saved = saved; self.moved_uid = moved_uid
+    let id: String; let saved: Bool; let moved_uid: String?; let completed_uid: String?
+    init(id: String, saved: Bool, moved_uid: String? = nil, completed_uid: String? = nil) {
+        self.id = id; self.saved = saved; self.moved_uid = moved_uid; self.completed_uid = completed_uid
     }
 }
-private struct Snapshot: Encodable { let v = 2; let edit_v1 = true; let move_v1 = true; let ts: Int64; let rid: String; let sid: String; let catalog: [String: String]; let policy: String?; let lists: [String: [Row]]?; let ack: Ack? }
+private struct Snapshot: Encodable {
+    let v = 2; let edit_v1 = true; let move_v1 = true; let history_capable_v1 = true
+    let history_v1: Bool?
+    let ts: Int64; let rid: String; let sid: String
+    let catalog: [String: String]; let policy: String?; let lists: [String: [Row]]?; let ack: Ack?
+}
+private struct HistoryRow: Encodable {
+    let uid: String; let rev: String; let title: String; let completed_ms: Int64; let recurring: Bool
+}
+private struct HistoryPage: Encodable {
+    let slot: String; let scan: String; let offset: Int; let rows: [HistoryRow]; let last: Bool; let more: Bool
+}
+private struct HistoryEnvelope: Encodable {
+    let v = 2; let ts: Int64; let rid: String; let sid: String; let policy: String
+    let history: HistoryPage
+}
 private struct Command: Decodable { let id: String; let slot: String; let uid: String; let rev: String; let expires: Int64 }
 private struct EditChanges: Decodable {
     let title: String?
@@ -104,8 +121,19 @@ private struct MoveCommand: Decodable {
         destination = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .destination)
     }
 }
+private struct ReopenCommand: Decodable {
+    let request: Command
+    let completed_ms: Int64
+    enum CodingKeys: String, CodingKey { case completed_ms }
+    init(from decoder: Decoder) throws {
+        request = try Command(from: decoder)
+        completed_ms = try decoder.container(keyedBy: CodingKeys.self).decode(Int64.self, forKey: .completed_ms)
+    }
+}
 private struct Reply: Decodable {
+    let reopen_command: ReopenCommand?
     let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
+    let history_v1: Bool?
     let command: Command?; let edit_command: EditCommand?; let move_command: MoveCommand?
 }
 
@@ -184,6 +212,14 @@ private final class Pilot {
     private let sessionID = rid()
     private var selected = Set<String>()
     private var policy: String?
+    private var historyMode = false
+    private var historyReady = false
+    private var historyDirty = true
+    private var historyRun: UUID?
+    private var historySending = false
+    private var historyStarted = Date.distantPast
+    private var historySentAt: Int64 = 0
+    private lazy var historyStore = EKEventStore()
     private let queue = URLSession(configuration: {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 4; c.timeoutIntervalForResource = 4
@@ -251,13 +287,23 @@ private final class Pilot {
                    recurring: item.hasRecurrenceRules, due: date, alarm: alarm.map { ms($0) })
     }
 
-    private func fetch(_ lists: [EKCalendar], then: @escaping ([EKReminder]?) -> Void) {
+    private func fetch(_ lists: [EKCalendar], completedNear date: Date? = nil, then: @escaping ([EKReminder]?) -> Void) {
         let fetchID = UUID()
         activeFetch = fetchID
-        let token = store.fetchReminders(matching: store.predicateForReminders(in: lists)) { output in
+        let activeOnly = historyMode && date == nil
+        let predicate: NSPredicate
+        if let date = date {
+            predicate = store.predicateForCompletedReminders(withCompletionDateStarting: date.addingTimeInterval(-1),
+                                                              ending: date.addingTimeInterval(1), calendars: lists)
+        } else if activeOnly {
+            predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: lists)
+        } else {
+            predicate = store.predicateForReminders(in: lists)
+        }
+        let token = store.fetchReminders(matching: predicate) { output in
             DispatchQueue.main.async {
                 guard self.activeFetch == fetchID else { return }
-                self.activeFetch = nil; then(output)
+                self.activeFetch = nil; then(activeOnly ? output?.filter { !$0.isCompleted } : output)
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
@@ -271,6 +317,7 @@ private final class Pilot {
     func start(_ config: Pairing) {
         log("STARTED: iCloud Reminders Bridge")
         observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.historyDirty = true
             self?.sync(config)
         }
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.sync(config) }
@@ -314,7 +361,9 @@ private final class Pilot {
 
     private func send(_ config: Pairing, _ catalog: [String: String], _ lists: [String: [Row]]?) {
         let id = rid()
-        let snapshot = Snapshot(ts: ms(), rid: id, sid: sessionID, catalog: catalog, policy: policy, lists: lists, ack: ack)
+        let sentMode = historyMode
+        let snapshot = Snapshot(history_v1: sentMode ? true : nil, ts: ms(), rid: id, sid: sessionID,
+                                catalog: catalog, policy: policy, lists: lists, ack: ack)
         guard let payload = try? JSONEncoder().encode(snapshot),
               let sealed = try? AES.GCM.seal(payload, using: config.key, authenticating: requestAAD),
               let bytes = sealed.combined?.base64EncodedData() else {
@@ -341,22 +390,125 @@ private final class Pilot {
                     self.finish(config); return
                 }
                 if lists != nil && self.policy == newPolicy { self.ack = nil }
-                let changed = self.selected != Set(listIDs) || self.policy != newPolicy
-                self.selected = Set(listIDs); self.policy = newPolicy
+                let newMode = reply.history_v1 == true
+                let changed = self.selected != Set(listIDs) || self.policy != newPolicy || sentMode != newMode
+                self.selected = Set(listIDs); self.policy = newPolicy; self.historyMode = newMode
+                self.historyReady = !changed && newMode
+                if changed { self.historyDirty = true }
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
-                if !changed, let move = reply.move_command, reply.command == nil, reply.edit_command == nil,
+                if !changed, newMode, let reopen = reply.reopen_command,
+                   reply.command == nil, reply.edit_command == nil, reply.move_command == nil,
+                   self.selected.contains(reopen.request.slot) {
+                    self.reopen(config, reopen)
+                } else if !changed, reply.reopen_command == nil, let move = reply.move_command, reply.command == nil, reply.edit_command == nil,
                    self.selected.contains(move.request.slot), self.selected.contains(move.destination) {
                     self.move(config, move)
-                } else if !changed, let edit = reply.edit_command, reply.command == nil, reply.move_command == nil,
+                } else if !changed, reply.reopen_command == nil, let edit = reply.edit_command, reply.command == nil, reply.move_command == nil,
                           self.selected.contains(edit.request.slot) {
                     self.write(config, edit.request, changes: edit.changes)
-                } else if !changed, let command = reply.command, reply.edit_command == nil, reply.move_command == nil,
+                } else if !changed, reply.reopen_command == nil, let command = reply.command, reply.edit_command == nil, reply.move_command == nil,
                           self.selected.contains(command.slot) {
                     self.write(config, command)
                 } else {
                     if changed { self.again = true }
                     self.finish(config)
+                    self.updateHistory(config)
                 }
+            }
+        }.resume()
+    }
+
+    private func updateHistory(_ config: Pairing) {
+        let end = Date()
+        let elapsed = end.timeIntervalSince(historyStarted)
+        guard historyReady, historyRun == nil, !historySending, let policy = policy, !selected.isEmpty,
+              (elapsed >= 30 || (historyDirty && elapsed >= 3) || elapsed < 0),
+              EKEventStore.authorizationStatus(for: .reminder) == .authorized else { return }
+        let sources = historyStore.sources.filter { $0.sourceType == .calDAV && $0.title == "iCloud" }
+        guard sources.count == 1 else { return }
+        let chosen = historyStore.calendars(for: .reminder).filter { calendar in
+            calendar.source.sourceIdentifier == sources[0].sourceIdentifier
+                && selected.contains(hash(calendar.calendarIdentifier))
+        }
+        let slots = selected
+        guard chosen.count == slots.count, Set(chosen.map { hash($0.calendarIdentifier) }) == slots else { return }
+        historyStarted = end; historyDirty = false
+        let run = UUID()
+        historyRun = run
+        let start = end.addingTimeInterval(-historyWindow)
+        let predicate = historyStore.predicateForCompletedReminders(withCompletionDateStarting: start, ending: end, calendars: chosen)
+        let token = historyStore.fetchReminders(matching: predicate) { output in
+            DispatchQueue.main.async {
+                guard self.historyRun == run else { return }
+                guard self.historyReady, self.policy == policy, self.selected == slots, let items = output else {
+                    self.historyRun = nil; self.historyDirty = true; return
+                }
+                var grouped: [String: [HistoryRow]] = [:]
+                let slotByCalendar = Dictionary(uniqueKeysWithValues: chosen.map { ($0.calendarIdentifier, hash($0.calendarIdentifier)) })
+                for item in items {
+                    guard item.isCompleted, let doneAt = item.completionDate, start <= doneAt, doneAt <= end,
+                          let slot = slotByCalendar[item.calendar.calendarIdentifier] else { continue }
+                    let current = self.row(item)
+                    grouped[slot, default: []].append(HistoryRow(uid: current.uid, rev: current.rev, title: current.title,
+                                                                 completed_ms: ms(doneAt), recurring: current.recurring))
+                }
+                let pages = slots.sorted().flatMap { self.historyPages(slot: $0, rows: grouped[$0] ?? []) }
+                self.historyRun = nil; self.historySending = true
+                self.sendHistory(config, policy: policy, slots: slots, pages: pages[...])
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            // Timeout only the EventKit read, not the network pages already in flight.
+            guard self.historyRun == run else { return }
+            self.historyStore.cancelFetchRequest(token)
+            self.historyRun = nil; self.historyDirty = true
+        }
+    }
+
+    private func historyPages(slot: String, rows: [HistoryRow]) -> [HistoryPage] {
+        let scan = rid()
+        let ordered = rows.sorted {
+            $0.completed_ms == $1.completed_ms ? $0.uid < $1.uid : $0.completed_ms > $1.completed_ms
+        }
+        let kept = Array(ordered.prefix(historyLimit))
+        if kept.isEmpty { return [HistoryPage(slot: slot, scan: scan, offset: 0, rows: [], last: true, more: false)] }
+        return stride(from: 0, to: kept.count, by: historyPageSize).map { offset in
+            let end = min(kept.count, offset + historyPageSize)
+            let last = end == kept.count
+            return HistoryPage(slot: slot, scan: scan, offset: offset, rows: Array(kept[offset..<end]),
+                               last: last, more: last && rows.count > historyLimit)
+        }
+    }
+
+    private func sendHistory(_ config: Pairing, policy: String, slots: Set<String>, pages: ArraySlice<HistoryPage>) {
+        guard historyReady, self.policy == policy, selected == slots, let page = pages.first else {
+            historySending = false; return
+        }
+        let id = rid()
+        historySentAt = max(ms(), historySentAt + 1)
+        let envelope = HistoryEnvelope(ts: historySentAt, rid: id, sid: sessionID, policy: policy, history: page)
+        guard let payload = try? JSONEncoder().encode(envelope),
+              let sealed = try? AES.GCM.seal(payload, using: config.key, authenticating: requestAAD),
+              let bytes = sealed.combined?.base64EncodedData(), bytes.count <= maxBox else {
+            sendHistory(config, policy: policy, slots: slots, pages: pages.drop(while: { $0.slot == page.slot })); return
+        }
+        var request = URLRequest(url: config.url)
+        request.httpMethod = "POST"; request.httpBody = bytes
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        queue.dataTask(with: request) { data, res, error in
+            DispatchQueue.main.async {
+                let remaining: ArraySlice<HistoryPage>
+                if error == nil, (res as? HTTPURLResponse)?.statusCode == 200,
+                   let data = data, data.count <= 4096, let decoded = Data(base64Encoded: data),
+                   let box = try? AES.GCM.SealedBox(combined: decoded),
+                   let plain = try? AES.GCM.open(box, using: config.key, authenticating: responseAAD),
+                   let reply = try? JSONDecoder().decode(Reply.self, from: plain), reply.rid == id, reply.paired {
+                    remaining = pages.dropFirst()
+                } else {
+                    // A failed list must not publish a partial result or stop other lists.
+                    remaining = pages.drop(while: { $0.slot == page.slot })
+                }
+                self.sendHistory(config, policy: policy, slots: slots, pages: remaining)
             }
         }.resume()
     }
@@ -398,9 +550,39 @@ private final class Pilot {
         }
     }
 
-    private func write(_ config: Pairing, _ command: Command, changes: EditChanges? = nil) {
+    private func reopen(_ config: Pairing, _ operation: ReopenCommand) {
+        let command = operation.request
         func report(_ saved: Bool) {
             ack = Ack(id: command.id, saved: saved)
+            historyDirty = true; again = true; finish(config)
+        }
+        let now = ms()
+        guard historyMode, command.expires > now, command.expires <= now + 13_000,
+              operation.completed_ms >= now - Int64(historyWindow * 1000), operation.completed_ms <= now,
+              EKEventStore.authorizationStatus(for: .reminder) == .authorized,
+              let list = calendars()?[command.slot], list.allowsContentModifications else { report(false); return }
+        let completed = Date(timeIntervalSince1970: Double(operation.completed_ms) / 1000)
+        fetch([list]) { active in
+            guard command.expires > ms(), let active = active, active.count < 100 else { report(false); return }
+            self.fetch([list], completedNear: completed) { items in
+                guard command.expires > ms(), let current = self.calendars()?[command.slot],
+                      current.calendarIdentifier == list.calendarIdentifier, current.allowsContentModifications,
+                      let item = items?.first(where: { hash($0.calendarItemIdentifier) == command.uid }),
+                      item.calendar.calendarIdentifier == current.calendarIdentifier,
+                      item.isCompleted, !item.hasRecurrenceRules,
+                      item.completionDate.map({ ms($0) }) == operation.completed_ms,
+                      self.row(item).rev == command.rev else { report(false); return }
+                item.isCompleted = false
+                do { try self.store.save(item, commit: true); report(!item.isCompleted) }
+                catch { self.store.reset(); report(false) }
+            }
+        }
+    }
+
+    private func write(_ config: Pairing, _ command: Command, changes: EditChanges? = nil) {
+        func report(_ saved: Bool, completedUID: String? = nil) {
+            ack = Ack(id: command.id, saved: saved, completed_uid: completedUID)
+            if completedUID != nil { historyDirty = true }
             log(saved ? "SAVED: sending refreshed state." : "REJECTED: expired, stale, unsupported reminder or alarm, or EventKit save failed.")
             again = true; finish(config)
         }
@@ -433,7 +615,13 @@ private final class Pilot {
                 if item.isCompleted { report(true); return }
                 item.isCompleted = true
             }
-            do { try self.store.save(item, commit: true); report(true) }
+            do {
+                try self.store.save(item, commit: true)
+                if self.historyMode && changes == nil {
+                    guard item.isCompleted else { report(false); return }
+                    report(true, completedUID: command.uid)
+                } else { report(true) }
+            }
             catch { self.store.reset(); report(false) }
         }
     }
@@ -535,7 +723,22 @@ if args.count == 2 && args[1] == "--self-test" {
         .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
     guard moveReply?.move_command?.request.slot == "from", moveReply?.move_command?.destination == "to",
           moveReply?.command == nil, moveReply?.edit_command == nil, encodedAck?["moved_uid"] as? String == demo else { exit(1) }
-    print("PASS: offline encryption, webhook, date, alarm and move protocol validation"); exit(0)
+    let reopenJSON = #"{"rid":"test","paired":true,"history_v1":true,"reopen_command":{"id":"test","slot":"from","uid":"item","rev":"revision","expires":100,"completed_ms":55}}"#
+    let reopenReply = try? JSONDecoder().decode(Reply.self, from: Data(reopenJSON.utf8))
+    let completedAck = (try? JSONEncoder().encode(Ack(id: "test", saved: true, completed_uid: demo)))
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    let historyRow = HistoryRow(uid: demo, rev: demo, title: "完成", completed_ms: 55, recurring: false)
+    let page = HistoryPage(slot: demo, scan: "test", offset: 0, rows: [historyRow], last: true, more: false)
+    let historyJSON = (try? JSONEncoder().encode(HistoryEnvelope(ts: 100, rid: "test", sid: "sid", policy: "policy", history: page)))
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    let history = historyJSON?["history"] as? [String: Any]
+    let encodedRows = history?["rows"] as? [[String: Any]]
+    guard moveReply?.history_v1 == nil, reopenReply?.history_v1 == true, reopenReply?.reopen_command?.completed_ms == 55,
+          reopenReply?.reopen_command?.request.uid == "item", reopenReply?.command == nil,
+          completedAck?["completed_uid"] as? String == demo, completedAck?["moved_uid"] == nil,
+          history?["last"] as? Bool == true, encodedRows?.first?["completed_ms"] as? Int == 55,
+          encodedRows?.first?["title"] as? String == "完成" else { exit(1) }
+    print("PASS: offline encryption, webhook, date, alarm, move, history and reopen protocol validation"); exit(0)
 }
 private let pilot = Pilot()
 private let nsapp = NSApplication.shared

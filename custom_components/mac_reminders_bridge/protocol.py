@@ -9,7 +9,11 @@ import re
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAX_BOX = 350_000
-MAX_ITEMS = 100  # Per list, including completed items.
+MAX_ITEMS = 100  # Active per list when history is negotiated; legacy includes completed.
+HISTORY_DAYS_MS = 30 * 86_400_000
+HISTORY_PAGE = 50
+HISTORY_MAX = 1000
+HISTORY_TTL = 120
 FRESH_MS = 18_000
 COMMAND_MS = 10_000
 MAX_LISTS = 10
@@ -136,4 +140,26 @@ def validate_lists(value, allowed):
 
 def valid_ack(value):
     return (isinstance(value, dict) and _match(REQ_ID, value.get("id")) and type(value.get("saved")) is bool
-            and ("moved_uid" not in value or (value["saved"] and valid_id(value["moved_uid"]))))
+            and not {"moved_uid", "completed_uid"} <= value.keys()
+            and all(value["saved"] and valid_id(value[field])
+                    for field in ("moved_uid", "completed_uid") if field in value))
+
+
+def validate_history(page, ts):
+    if not isinstance(page, dict) or not valid_id(page.get("slot")) or not _match(REQ_ID, page.get("scan")):
+        raise ValueError("history identifiers")
+    offset, rows, last, more = (page.get(k) for k in ("offset", "rows", "last", "more"))
+    if (type(offset) is not int or not 0 <= offset < HISTORY_MAX or offset % HISTORY_PAGE
+        or type(last) is not bool or type(more) is not bool or not isinstance(rows, list)
+        or len(rows) > HISTORY_PAGE or (not last and len(rows) != HISTORY_PAGE)
+        or (not rows and offset != 0) or (not last and offset + len(rows) == HISTORY_MAX)
+        or (more and (not last or offset + len(rows) != HISTORY_MAX))):
+        raise ValueError("history page bounds")
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != {"uid", "title", "completed_ms", "rev", "recurring"}:
+            raise ValueError("history fields")
+        uid, title, done_at = row["uid"], row["title"], row["completed_ms"]
+        if (not valid_id(uid) or not valid_id(row["rev"]) or type(row["recurring"]) is not bool or not isinstance(title, str) or len(title) > 180
+            or type(done_at) is not int or not ts - HISTORY_DAYS_MS - HISTORY_TTL * 1000 <= done_at <= ts):
+            raise ValueError("history row")
+    return page

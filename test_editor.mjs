@@ -15,6 +15,13 @@ const fakePage = `<!doctype html><mac-reminders-editor></mac-reminders-editor>
 import * as editor from '/editor.js';
 window.editor = editor;
 window.calls = [];
+window.historyRows = {};
+window.historyCalls = [];
+window.pushHistory = (id) => {
+  const attrs = states[id].attributes;
+  attrs.mac_reminders_history_revision = (attrs.mac_reminders_history_revision ?? 0) + 1;
+  panel.hass = {...hass};
+};
 window.subscribers = new Map();
 const list = (entity_id, friendly_name, mac_reminders_move = true, state = '1', features = 52, mac_reminders_complete = true) => ({
   entity_id, state, attributes: { mac_reminders_bridge: true, mac_reminders_move, mac_reminders_complete, friendly_name, supported_features: features },
@@ -41,6 +48,21 @@ window.hass = {
     return () => callbacks.delete(cb);
   } },
   async callWS(data) {
+    if (data.type === 'mac_reminders_bridge/history') {
+      historyCalls.push(data);
+      return { status: 'ready', more: false, items: structuredClone(historyRows[data.entity_id] ?? []) };
+    }
+    if (data.type === 'mac_reminders_bridge/reopen') {
+      historyCalls.push(data);
+      if (window.historyGate) await window.historyGate;
+      if (window.historyFailure) throw new Error('Mac refused the reopen');
+      const id = data.entity_id;
+      historyRows[id] = historyRows[id].filter(row => row.uid !== data.uid);
+      rows[id].push({ uid: data.uid, summary: '重新開啟的提醒', status: 'needs_action' });
+      pushHistory(id);
+      pushItems(id);
+      return;
+    }
     const items = structuredClone(rows[data.entity_id]);
     for (const row of items) {
       if (row.due == null) delete row.due;
@@ -287,3 +309,64 @@ test("due label appears below title; date-only is not overdue until next local d
 });
 
 test.after(() => browser.close());
+
+test("completed history is collapsed, list-specific, and uses completion time with safe text", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  await page.evaluate(() => {
+    historyRows['todo.source'] = [{uid: 'done-1', rev: 'rev-1', title: '<img src=x> 完成', recurring: false, completed_ms: Date.parse('2026-12-11T06:30:00Z')}];
+  });
+  assert.equal(await page.locator('#history').evaluate(el => el.open), false);
+  assert.deepEqual(await page.evaluate(() => historyCalls), []);
+  await page.locator('#history summary').click();
+  const history = page.locator('.history-row');
+  await history.first().waitFor();
+  assert.match(await history.first().innerText(), /<img src=x> 完成/);
+  assert.match(await history.first().innerText(), /11\/12\/2026.*2:30/is);
+  assert.equal(await history.locator('img').count(), 0);
+  await listButton(page, destination).click();
+  assert.equal(await page.locator('#history').evaluate(el => el.open), false);
+  assert.equal(await history.count(), 0);
+});
+
+test("reopen waits for confirmation, reports failure, and restores the active row on success", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  await page.evaluate(() => {
+    historyRows['todo.source'] = [{uid: 'done-1', rev: 'rev-1', title: '完成過', recurring: false, completed_ms: Date.now()}];
+    window.historyGate = new Promise(resolve => {window.releaseHistory = resolve;});
+    window.historyFailure = true;
+  });
+  await page.locator('#history summary').click();
+  await page.locator('.reopen').click();
+  await page.locator('#completion').filter({ hasText: '等候 Mac 確認' }).waitFor();
+  assert.equal(await page.locator('.history-row').count(), 1);
+  await page.evaluate(() => releaseHistory());
+  await page.locator('#completion-error').filter({ hasText: '未能確認重新開啟' }).waitFor();
+  assert.equal(await page.locator('.history-row').count(), 1);
+  await page.evaluate(() => { window.historyFailure = false; });
+  await page.locator('.reopen').click();
+  await page.locator('#completion').filter({ hasText: '已標記未完成' }).waitFor();
+  await page.locator('.reminder').filter({ hasText: '重新開啟的提醒' }).waitFor();
+  assert.equal(await page.locator('.history-row').count(), 0);
+  assert.deepEqual((await page.evaluate(() => historyCalls)).filter(entry => entry.type.endsWith('/reopen')), [
+    {type: 'mac_reminders_bridge/reopen', entity_id: source, uid: 'done-1', rev: 'rev-1'},
+    {type: 'mac_reminders_bridge/reopen', entity_id: source, uid: 'done-1', rev: 'rev-1'},
+  ]);
+});
+
+test("history updates while expanded and blocks reopening recurring or read-only reminders", async (t) => {
+  const page = await setup(t, "Asia/Hong_Kong", false, false);
+  await page.locator('#history summary').click();
+  await page.locator('#history-status').filter({ hasText: '冇已完成提醒' }).waitFor();
+  await page.evaluate(() => {
+    historyRows['todo.source'] = [{uid:'a', title:'重複完成', recurring:true, completed_ms:Date.now()},
+                                  {uid:'b', title:'一般完成', recurring:false, completed_ms:Date.now()}];
+    pushHistory('todo.source');
+  });
+  await page.getByRole('button', {name:'標記未完成：一般完成'}).waitFor();
+  assert.equal(await page.getByRole('button', {name:'標記未完成：重複完成'}).isDisabled(), true);
+  await page.evaluate(() => {
+    states['todo.source'].attributes.mac_reminders_complete = false;
+    pushHistory('todo.source');
+  });
+  assert.equal(await page.getByRole('button', {name:'標記未完成：一般完成'}).isDisabled(), true);
+});
