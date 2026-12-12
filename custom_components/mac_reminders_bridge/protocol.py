@@ -10,7 +10,9 @@ import re
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAX_BOX = 350_000
-MAX_ITEMS = 100  # Active per list when history is negotiated; legacy includes completed.
+MAX_ITEMS = 100  # Legacy unpaged limit per list.
+ACTIVE_PAGE_SIZE = 50
+ACTIVE_PAGE_TTL = 10  # Maximum silence between pages, not a cap on scan length.
 HISTORY_DAYS_MS = 30 * 86_400_000
 HISTORY_PAGE = 50
 HISTORY_MAX = 1000
@@ -133,11 +135,11 @@ def validate_catalog(value):
     return value
 
 
-def validate_lists(value, allowed):
+def validate_lists(value, allowed, *, limit=MAX_ITEMS):
     if not isinstance(value, dict) or not value.keys() <= allowed.keys():
         raise ValueError("not selected")
     for items in value.values():
-        if not isinstance(items, list) or len(items) > MAX_ITEMS:
+        if not isinstance(items, list) or len(items) > limit:
             raise ValueError("list size")
         ids = set()
         for item in items:
@@ -158,6 +160,18 @@ def validate_lists(value, allowed):
                     raise ValueError("daily recurrence")
             ids.add(uid)
     return value
+
+
+def validate_active_page(page, lists):
+    if not isinstance(page, dict) or page.keys() != {"scan", "offset", "last"}:
+        raise ValueError("active page fields")
+    scan, offset, last = page["scan"], page["offset"], page["last"]
+    count = sum(map(len, lists.values()))
+    if (not _match(REQ_ID, scan) or type(offset) is not int or offset < 0 or offset % ACTIVE_PAGE_SIZE
+        or type(last) is not bool or count > ACTIVE_PAGE_SIZE or (not last and count != ACTIVE_PAGE_SIZE)
+        or (offset and not count)):
+        raise ValueError("active page bounds")
+    return scan, offset, last
 
 
 def valid_ack(value):

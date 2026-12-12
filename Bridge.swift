@@ -10,6 +10,7 @@ private let requestAAD = Data("mac-reminders-bridge/v2/request".utf8)
 private let responseAAD = Data("mac-reminders-bridge/v2/response".utf8)
 private let pairAAD = Data("mac-reminders-bridge/v2/enroll".utf8)
 private let maxBox = 350_000
+private let activePageSize = 50
 private let historyPageSize = 50, historyLimit = 1000
 private let historyWindow: TimeInterval = 30 * 24 * 60 * 60
 
@@ -75,7 +76,26 @@ private struct Ack: Encodable {
         self.id = id; self.saved = saved; self.moved_uid = moved_uid; self.completed_uid = completed_uid
     }
 }
+private struct ActivePage: Encodable {
+    let scan: String; let offset: Int; let last: Bool
+}
+private struct ActiveBatch {
+    let page: ActivePage; let lists: [String: [Row]]
+}
+private func activeBatches(_ lists: [String: [Row]], scan: String) -> [ActiveBatch] {
+    let empty = lists.mapValues { _ in [Row]() }
+    let rows = lists.keys.sorted().flatMap { slot in (lists[slot] ?? []).map { (slot, $0) } }
+    return stride(from: 0, to: rows.count, by: activePageSize).map { offset in
+        let end = min(offset + activePageSize, rows.count)
+        var pageLists = empty
+        for (slot, row) in rows[offset..<end] { pageLists[slot, default: []].append(row) }
+        return ActiveBatch(page: ActivePage(scan: scan, offset: offset, last: end == rows.count), lists: pageLists)
+    }
+}
 private struct Snapshot: Encodable {
+    let active_paging_v1: Bool?
+    let active_page: ActivePage?
+    let active_lists: [String: [Row]]?
     let v = 2; let edit_v1 = true; let move_v1 = true; let history_capable_v1 = true
     let history_v1: Bool?
     let ts: Int64; let rid: String; let sid: String
@@ -141,6 +161,8 @@ private struct ReopenCommand: Decodable {
     }
 }
 private struct Reply: Decodable {
+    let active_paging_v1: Bool?
+    let active_page_accepted: Bool?
     let reopen_command: ReopenCommand?
     let repeat_command: RepeatCommand?
     let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
@@ -265,6 +287,8 @@ private final class Pilot {
     private let sessionID = rid()
     private var selected = Set<String>()
     private var policy: String?
+    private var activePaging = false
+    private var activeSentAt: Int64 = 0
     private var historyMode = false
     private var historyReady = false
     private var historyDirty = true
@@ -413,27 +437,47 @@ private final class Pilot {
             for (key, list) in chosen {
                 snapshot[key] = items.filter { $0.calendar.calendarIdentifier == list.calendarIdentifier }.map { self.row($0) }
             }
-            guard snapshot.values.allSatisfy({ $0.count <= 100 }) else {
-                self.log("WAITING: A selected list exceeds 100 items; sending list names only.")
+            guard self.activePaging || snapshot.values.allSatisfy({ $0.count <= 100 }) else {
+                self.log("WAITING: A selected list exceeds the legacy 100-item limit; update HA to enable active paging.")
                 self.send(config, catalog, nil); return
             }
-            self.send(config, catalog, snapshot)
+            if snapshot.values.contains(where: { $0.count > 100 }) {
+                self.sendActive(config, catalog, activeBatches(snapshot, scan: rid())[...])
+            } else {
+                self.send(config, catalog, snapshot)
+            }
         }
     }
 
-    private func send(_ config: Pairing, _ catalog: [String: String], _ lists: [String: [Row]]?) {
+    private func sendActive(_ config: Pairing, _ catalog: [String: String], _ batches: ArraySlice<ActiveBatch>) {
+        guard let batch = batches.first else { send(config, catalog, nil); return }
+        send(config, catalog, batch.lists, batches: batches)
+    }
+
+    private func send(_ config: Pairing, _ catalog: [String: String], _ lists: [String: [Row]]?,
+                      batches: ArraySlice<ActiveBatch>? = nil) {
         let id = rid()
-        let sentMode = historyMode
-        let snapshot = Snapshot(history_v1: sentMode ? true : nil, ts: ms(), rid: id, sid: sessionID,
-                                catalog: catalog, policy: policy, lists: lists, ack: ack)
+        let sentMode = historyMode, sentPaging = activePaging
+        let page = batches?.first?.page
+        activeSentAt = max(ms(), activeSentAt + 1)
+        let snapshot = Snapshot(active_paging_v1: sentPaging ? true : nil, active_page: page,
+                                active_lists: page == nil ? nil : lists, history_v1: sentMode ? true : nil,
+                                ts: activeSentAt, rid: id, sid: sessionID, catalog: catalog, policy: policy,
+                                lists: page == nil ? lists : nil, ack: page?.last == false ? nil : ack)
         guard let payload = try? JSONEncoder().encode(snapshot),
               let sealed = try? AES.GCM.seal(payload, using: config.key, authenticating: requestAAD),
               let bytes = sealed.combined?.base64EncodedData() else {
             log("ERROR: Could not encode/encrypt snapshot."); finish(config); return
         }
         guard bytes.count <= maxBox else {
-            if lists != nil { send(config, catalog, nil); return }
-            log("WAITING: Catalog above bridge size limit."); finish(config); return
+            if let lists = lists, batches == nil {
+                if sentPaging && lists.values.contains(where: { !$0.isEmpty }) {
+                    sendActive(config, catalog, activeBatches(lists, scan: rid())[...])
+                } else { send(config, catalog, nil) }
+                return
+            }
+            log(page == nil ? "WAITING: Catalog above bridge size limit." : "WAITING: Active page above bridge size limit.")
+            finish(config); return
         }
         var request = URLRequest(url: config.url)
         request.httpMethod = "POST"
@@ -445,16 +489,30 @@ private final class Pilot {
                       let data = data, data.count <= 4096, let decoded = Data(base64Encoded: data),
                       let box = try? AES.GCM.SealedBox(combined: decoded),
                       let plain = try? AES.GCM.open(box, using: config.key, authenticating: responseAAD),
-                      let reply = try? JSONDecoder().decode(Reply.self, from: plain), reply.rid == id, reply.paired,
-                      let listIDs = reply.selection, listIDs.count <= 10, listIDs.allSatisfy({ decodeKey($0) != nil }),
-                      let newPolicy = reply.policy else {
+                      let reply = try? JSONDecoder().decode(Reply.self, from: plain), reply.rid == id, reply.paired else {
                     self.log("WAITING: HA did not return an authenticated response. Check connection and clocks.")
+                    if batches != nil { self.send(config, catalog, nil) } else { self.finish(config) }
+                    return
+                }
+                if let batches = batches {
+                    guard reply.active_paging_v1 == true, reply.active_page_accepted == true else {
+                        self.log("WAITING: HA did not acknowledge the active page; refreshing the selection.")
+                        self.send(config, catalog, nil); return
+                    }
+                    if page?.last == false {
+                        self.sendActive(config, catalog, batches.dropFirst()); return
+                    }
+                }
+                guard let listIDs = reply.selection, listIDs.count <= 10,
+                      listIDs.allSatisfy({ decodeKey($0) != nil }), let newPolicy = reply.policy else {
+                    self.log("WAITING: HA reply did not include the authorized selection.")
                     self.finish(config); return
                 }
                 if lists != nil && self.policy == newPolicy { self.ack = nil }
                 let newMode = reply.history_v1 == true
                 let changed = self.selected != Set(listIDs) || self.policy != newPolicy || sentMode != newMode
                 self.selected = Set(listIDs); self.policy = newPolicy; self.historyMode = newMode
+                self.activePaging = newMode && reply.active_paging_v1 == true
                 self.historyReady = !changed && newMode
                 if changed { self.historyDirty = true }
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
@@ -601,7 +659,7 @@ private final class Pilot {
                   let from = lists[command.slot], let to = lists[operation.destination],
                   from.calendarIdentifier == source.calendarIdentifier, to.calendarIdentifier == target.calendarIdentifier,
                   from.allowsContentModifications, to.allowsContentModifications,
-                  items.filter({ $0.calendar.calendarIdentifier == to.calendarIdentifier }).count < 100,
+                  self.activePaging || items.filter({ $0.calendar.calendarIdentifier == to.calendarIdentifier }).count < 100,
                   let item = items.first(where: {
                       $0.calendar.calendarIdentifier == from.calendarIdentifier && hash($0.calendarItemIdentifier) == command.uid
                   }), self.row(item).rev == command.rev, let schedule = MoveSchedule(item) else { report(); return }
@@ -634,7 +692,8 @@ private final class Pilot {
               let list = calendars()?[command.slot], list.allowsContentModifications else { report(false); return }
         let completed = Date(timeIntervalSince1970: Double(operation.completed_ms) / 1000)
         fetch([list]) { active in
-            guard command.expires > ms(), let active = active, active.count < 100 else { report(false); return }
+            guard command.expires > ms(), let active = active,
+                  self.activePaging || active.count < 100 else { report(false); return }
             self.fetch([list], completedNear: completed) { items in
                 guard command.expires > ms(), let current = self.calendars()?[command.slot],
                       current.calendarIdentifier == list.calendarIdentifier, current.allowsContentModifications,
@@ -872,6 +931,22 @@ if args.count == 2 && args[1] == "--self-test" {
           completedAck?["completed_uid"] as? String == demo, completedAck?["moved_uid"] == nil,
           history?["last"] as? Bool == true, encodedRows?.first?["completed_ms"] as? Int == 55,
           encodedRows?.first?["title"] as? String == "完成" else { exit(1) }
+    let synthetic = (0..<137).map { i in
+        Row(uid: hash("demo:\(i)"), rev: demo, title: String(repeating: "測", count: 180),
+            done: false, recurring: false, due: nil, alarm: nil, repeat_next_ms: nil)
+    }
+    let testBatches = activeBatches([demo: synthetic, hash("empty list"): []], scan: rid())
+    guard testBatches.map({ $0.page.offset }) == [0, 50, 100],
+          testBatches.map({ $0.page.last }) == [false, false, true],
+          testBatches.flatMap({ $0.lists[demo] ?? [] }).map({ $0.uid }) == synthetic.map({ $0.uid }),
+          testBatches.allSatisfy({ $0.lists[hash("empty list")]?.isEmpty == true && $0.lists.count == 2 }),
+          let testBatch = testBatches.first,
+          let activeJSON = try? JSONEncoder().encode(Snapshot(active_paging_v1: true, active_page: testBatch.page,
+              active_lists: testBatch.lists, history_v1: true, ts: 100, rid: rid(), sid: rid(),
+              catalog: [:], policy: "test", lists: nil, ack: nil)),
+          let activeWire = (try? JSONSerialization.jsonObject(with: activeJSON)) as? [String: Any],
+          activeWire["active_lists"] != nil, activeWire["lists"] == nil,
+          ((activeJSON.count + 28 + 2) / 3) * 4 <= maxBox else { exit(1) }
     let repeatJSON = #"{"rid":"test","paired":true,"history_v1":true,"repeat_command":{"id":"test","slot":"from","uid":"item","rev":"revision","expires":100,"next_ms":86401000}}"#
     let repeatReply = try? JSONDecoder().decode(Reply.self, from: Data(repeatJSON.utf8))
     let sampleStore = EKEventStore()
@@ -892,7 +967,7 @@ if args.count == 2 && args[1] == "--self-test" {
     }
     sample.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, end: nil)]
     guard DailySchedule(sample) == nil else { exit(1) }
-    print("PASS: offline encryption, webhook, date, alarm, move, history, reopen and daily recurrence validation"); exit(0)
+    print("PASS: offline encryption, webhook, date, alarm, move, history, active paging, reopen and daily recurrence validation"); exit(0)
 }
 private let pilot = Pilot()
 private let nsapp = NSApplication.shared

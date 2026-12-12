@@ -151,6 +151,170 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         return task
 
+    def active_rows(self, size):
+        return [dict(self.item, uid=f"{i:064x}", alarm=None) for i in range(size)]
+
+    async def active_page(self, rows, *, offset=0, last=False, scan="a" * 32, slot=FIRST, **attrs):
+        payload = {"catalog": self.catalog, "policy": "test-policy", "active_paging_v1": True, "history_v1": True,
+                   "active_page": {"scan": scan, "offset": offset, "last": last},
+                   "active_lists": {FIRST: [], SECOND: [], slot: rows}, **attrs}
+        return await self.post(self.message(**payload))
+
+    async def test_active_pages_publish_only_complete_snapshot_in_native_todo(self):
+        await self.start_history()
+        self.entry.options[app.OPT_SHOW_NATIVE_HISTORY] = True
+        history = self.history_row("8" * 64)
+        old_history = self.history_row("9" * 64, completed_ms=self.counter - app.HISTORY_DAYS_MS - 1000)
+        # The validator tolerates small clock skew, but the stored/projected history still filters at 30 days.
+        self.assertEqual((await self.post_history([history, old_history]))[0], 200)
+        rows = self.active_rows(137)
+        rows[0]["due"] = "2028-02-29"
+        first, second = PilotTodo(self.bridge, FIRST, "First"), PilotTodo(self.bridge, SECOND, "Second")
+        old_snapshot = self.bridge.lists
+        old_event_count = len(self.events)
+        with patch.object(app, "async_dispatcher_send") as dispatch:
+            for offset in (0, 50):
+                code, reply = await self.active_page(rows[offset:offset + 50], offset=offset)
+                self.assertEqual(code, 200)
+                self.assertTrue(reply["active_paging_v1"] and reply["active_page_accepted"])
+                self.assertNotIn("command", reply)
+                self.assertIs(self.bridge.lists, old_snapshot)
+                self.assertEqual(len(self.events), old_event_count)
+                dispatch.assert_not_called()
+                first._refresh()
+                self.assertEqual({item.uid for item in first._attr_todo_items}, {UID, history["uid"]})
+            code, reply = await self.active_page(rows[100:], offset=100, last=True)
+            self.assertEqual(code, 200)
+            self.assertTrue(reply["active_page_accepted"])
+            dispatch.assert_called_once_with(self.hass, app.SIGNAL)
+        first._refresh()
+        second._refresh()
+        self.assertEqual(len(self.events), old_event_count + 1)
+        self.assertEqual(second._attr_todo_items, [])
+        active = [item for item in first._attr_todo_items if item.status == Status.NEEDS_ACTION]
+        self.assertEqual(len(active), 137)
+        self.assertEqual({item.uid for item in active}, {row["uid"] for row in rows})
+        self.assertEqual(sum(item.due is None for item in active), 136)
+        self.assertEqual([item.uid for item in first._attr_todo_items if item.status == Status.COMPLETED], [history["uid"]])
+
+    async def test_active_page_rejections_preserve_last_complete_snapshot(self):
+        await self.start_history()
+        rows = self.active_rows(137)
+        old_snapshot = self.bridge.lists
+        old_event_count = len(self.events)
+        self.assertEqual((await self.active_page(rows[:50]))[0], 200)
+        for label, rows_for_page, fields in (
+            ("missing page", rows[100:], {"offset": 100, "last": True}),
+            ("replayed first page", rows[:50], {}),
+            ("duplicate UID across pages", rows[:50], {"offset": 50}),
+            ("new scan ID mid-stream", rows[50:100], {"offset": 50, "scan": "b" * 32}),
+            ("other Mac session", rows[50:100], {"offset": 50, "sid": "c" * 32}),
+            ("old policy", rows[50:100], {"offset": 50, "policy": "old"}),
+            ("wrong capability", rows[50:100], {"offset": 50, "active_paging_v1": False}),
+            ("missing list", [], {"offset": 50, "active_lists": {FIRST: rows[50:100]}}),
+            ("unselected list", [], {"offset": 50, "slot": THIRD}),
+            ("short non-final page", rows[50:99], {"offset": 50}),
+            ("oversized page", rows[50:101], {"offset": 50, "last": True}),
+            ("completed row", [dict(rows[50], done=True)], {"offset": 50, "last": True}),
+            ("ack before last page", rows[50:100], {"offset": 50, "ack": {"id": "f" * 32, "saved": True}}),
+            ("legacy lists field", [], {"offset": 50, "lists": {}, "last": True}),
+            ("mixed history envelope", [], {"offset": 50, "history": {}, "last": True}),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual((await self.active_page(rows_for_page, **fields))[0], 400)
+                self.assertIs(self.bridge.lists, old_snapshot)
+                self.assertEqual(len(self.events), old_event_count)
+        self.assertEqual((await self.active_page(rows[50:100], offset=50))[0], 200)
+        self.assertEqual((await self.active_page(rows[100:], offset=100, last=True))[0], 200)
+
+    async def test_active_page_expiry_and_restart_do_not_publish_partial_data(self):
+        await self.start_history()
+        rows = self.active_rows(51)
+        self.assertEqual((await self.active_page(rows[:50]))[0], 200)
+        expired = self.bridge.active_scan["received"] + app.ACTIVE_PAGE_TTL + 1
+        with patch.object(app.time, "monotonic", return_value=expired):
+            self.assertEqual((await self.active_page(rows[50:], offset=50, last=True))[0], 400)
+        self.assertIn(UID, self.bridge.lists[FIRST])
+        self.bridge = app.Bridge(self.hass, self.entry)
+        self.assertEqual((await self.active_page(rows[50:], offset=50, last=True))[0], 400)
+        self.assertEqual(self.bridge.lists, {})
+        self.assertEqual((await self.active_page(rows[:50], scan="b" * 32))[0], 200)
+        self.assertEqual((await self.active_page(rows[50:], offset=50, scan="b" * 32, last=True))[0], 200)
+        self.assertEqual(len(self.bridge.lists[FIRST]), 51)
+
+    async def test_reopen_into_large_list_waits_for_final_page_and_ack(self):
+        rows = self.active_rows(101)
+        await self.start_history()
+        for offset in (0, 50, 100):
+            result, _ = await self.active_page(rows[offset:offset + 50], offset=offset, last=offset == 100)
+            self.assertEqual(result, 200)
+        old_snapshot = self.bridge.lists
+        row = self.history_row()
+        self.assertEqual((await self.post_history([row]))[0], 200)
+        request = asyncio.create_task(self.bridge.reopen(FIRST, UID, row["rev"]))
+        await asyncio.sleep(0)
+        try:
+            for offset in (0, 50, 100):
+                result, reply = await self.active_page(rows[offset:offset + 50], offset=offset,
+                                                       scan="b" * 32, last=offset == 100)
+                self.assertEqual(result, 200)
+                if offset < 100:
+                    self.assertNotIn("reopen_command", reply)
+                    self.assertIs(self.bridge.lists, old_snapshot)
+            cmd = reply["reopen_command"]
+            self.assertEqual(cmd["uid"], UID)
+            rows.append(self.item)
+            for offset in (0, 50, 100):
+                fields = {"ack": {"id": cmd["id"], "saved": True}} if offset == 100 else {}
+                result, _ = await self.active_page(rows[offset:offset + 50], offset=offset,
+                                                   scan="c" * 32, last=offset == 100, **fields)
+                self.assertEqual(result, 200)
+                if offset < 100:
+                    self.assertFalse(request.done())
+            await request
+            self.assertIn(UID, self.bridge.lists[FIRST])
+            self.assertEqual(len(self.bridge.lists[FIRST]), 102)
+            self.assertEqual(self.bridge.history_view(FIRST)["items"], [])
+        finally:
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+    async def test_move_into_large_list_can_dispatch_and_confirm(self):
+        await self.start_history()
+        self.entry.options["move"] = [FIRST, SECOND]
+        rows = self.active_rows(101)
+        scan = "a" * 32
+        for offset in (0, 50, 100):
+            more = {"active_lists": {FIRST: [self.item], SECOND: rows[offset:]}} if offset == 100 else {}
+            result, _ = await self.active_page(rows[offset:offset + 50], offset=offset, last=offset == 100,
+                                               slot=SECOND, scan=scan, move_v1=True, **more)
+            self.assertEqual(result, 200)
+        request = asyncio.create_task(self.bridge.move(FIRST, SECOND, UID))
+        await asyncio.sleep(0)
+        try:
+            for offset in (0, 50, 100):
+                more = {"active_lists": {FIRST: [self.item], SECOND: rows[offset:]}} if offset == 100 else {}
+                result, reply = await self.active_page(rows[offset:offset + 50], offset=offset, last=offset == 100,
+                                                       slot=SECOND, scan="b" * 32, move_v1=True, **more)
+                self.assertEqual(result, 200)
+            cmd = reply["move_command"]
+            self.assertEqual(cmd["destination"], SECOND)
+            rows.append(self.item)
+            for offset in (0, 50, 100):
+                fields = {"ack": {"id": cmd["id"], "saved": True, "moved_uid": UID}} if offset == 100 else {}
+                result, _ = await self.active_page(rows[offset:offset + 50], offset=offset, last=offset == 100,
+                                                   slot=SECOND, scan="c" * 32, move_v1=True, **fields)
+                self.assertEqual(result, 200)
+            await request
+            self.assertEqual(self.bridge.lists[FIRST], {})
+            self.assertEqual(len(self.bridge.lists[SECOND]), 102)
+            self.assertIn(UID, self.bridge.lists[SECOND])
+        finally:
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
     async def test_one_time_pairing_and_derived_key_after_restart(self):
         message = self.message(client=CLIENT)
         self.assertEqual((await self.post(message, bytes.fromhex(TOKEN), app.PAIR))[0], 403)

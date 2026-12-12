@@ -22,10 +22,10 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
-from .protocol import (COMMAND_MS, FRESH_MS, HISTORY_DAYS_MS, HISTORY_TTL, MAX_BOX, MAX_ITEMS, PAIR,
+from .protocol import (ACTIVE_PAGE_SIZE, ACTIVE_PAGE_TTL, COMMAND_MS, FRESH_MS, HISTORY_DAYS_MS, HISTORY_TTL, MAX_BOX, MAX_ITEMS, PAIR,
                        REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, occurrence_uid, repeat_completion_matches,
                        seal, unseal, valid_ack, valid_id,
-                       validate_catalog, validate_header, validate_history, validate_lists)
+                       validate_active_page, validate_catalog, validate_header, validate_history, validate_lists)
 
 DOMAIN = "mac_reminders_bridge"
 SIGNAL = f"{DOMAIN}_snapshot"
@@ -60,6 +60,8 @@ class Bridge:
         self.online = False
         self.edit_v1 = False
         self.move_v1 = False
+        self.active_paging_v1 = False
+        self.active_scan = None
         self.history_scope = None  # (Mac session, authorized selection policy)
         self.history = {}
         self.history_pages = {}
@@ -111,6 +113,9 @@ class Bridge:
             self.online = False
         if self.items_at is not None and clock - self.items_at > FRESH_MS / 1000:
             self.items_at = None
+        if self.active_scan and (clock - self.active_scan["received"] > ACTIVE_PAGE_TTL
+                                 or self.active_scan["scope"][1] != self.policy):
+            self.active_scan = None
         expired = {slot for slot, (_, _, received) in self.history.items() if clock - received > HISTORY_TTL}
         for slot in expired:
             self.history.pop(slot)
@@ -204,7 +209,7 @@ class Bridge:
                    if identifier in (row["uid"], row["title"])]
         if len(matches) != 1:
             raise ServiceValidationError("No unique reminder matches. Use the exact title or the UID from todo.get_items.")
-        if len(self.lists.get(destination, {})) >= MAX_ITEMS:
+        if self._at_legacy_capacity(destination):
             raise ServiceValidationError("The destination list is already at the bridge's 100-item limit.")
         await self._write(source, matches[0], destination=destination)
 
@@ -225,8 +230,11 @@ class Bridge:
                          else self.entry.options.get(OPT_SHOW_EDITOR) is True))
         return slot in self.writable
 
+    def _at_legacy_capacity(self, slot):
+        return not self.active_paging_v1 and len(self.lists.get(slot, {})) >= MAX_ITEMS
+
     def _reopen_candidate(self, slot, uid):
-        if len(self.lists.get(slot, {})) >= MAX_ITEMS or uid in self.lists.get(slot, {}):
+        if self._at_legacy_capacity(slot) or uid in self.lists.get(slot, {}):
             return None
         return next((row for row in self.history_view(slot)["items"] if row["uid"] == uid), None)
 
@@ -242,8 +250,10 @@ class Bridge:
             raise HomeAssistantError(f"Mac or list is not ready to {operation} this reminder. Nothing queued.")
         if operation == "reopen":
             item = self._reopen_candidate(slot, uid)
+            if self._at_legacy_capacity(slot):
+                raise HomeAssistantError("Cannot reopen: this legacy Bridge is limited to 100 active items per list.")
             if not item or item["rev"] != reopen_rev or item["recurring"]:
-                raise HomeAssistantError("Cannot reopen this reminder: stale history, recurring reminder, or 100 active items. Check Apple Reminders.")
+                raise HomeAssistantError("Cannot reopen this reminder: stale history or recurring reminder. Check Apple Reminders.")
         else:
             item = self.lists.get(slot, {}).get(uid)
             if operation == "complete_repeat":
@@ -290,6 +300,31 @@ class Bridge:
         self.key, self.pairing = key, None
         return response(seal(key, RESPONSE, {"rid": payload["rid"], "paired": True}))
 
+    def _stage_active(self, data, catalog, items):
+        scan, offset, last = validate_active_page(data["active_page"], items)
+        if "ack" in data and data["ack"] is not None and not last:
+            raise ValueError("ack before final active page")
+        clock = time.monotonic()
+        scope = (data["sid"], self.policy, catalog, data.get("edit_v1"), data.get("move_v1"))
+        stage = self.active_scan
+        if not offset:
+            if stage and data["ts"] <= stage["ts"]:
+                raise ValueError("stale active scan")
+            if stage and stage["scope"] == scope and stage["scan"] == scan:
+                raise ValueError("duplicate active scan")
+            stage = {"scope": scope, "scan": scan, "offset": 0,
+                     "rows": {slot: {} for slot in items}}
+        elif (not stage or stage["scope"] != scope or stage["scan"] != scan or stage["offset"] != offset
+              or clock - stage["received"] > ACTIVE_PAGE_TTL or stage["ts"] >= data["ts"]):
+            raise ValueError("unexpected active page")
+        if any(row["uid"] in stage["rows"][slot] for slot, rows in items.items() for row in rows):
+            raise ValueError("duplicate across active pages")
+        for slot, rows in items.items():
+            stage["rows"][slot].update((row["uid"], row) for row in rows)
+        stage.update(offset=offset + sum(map(len, items.values())), received=clock, ts=data["ts"])
+        self.active_scan = None if last else stage
+        return {slot: list(rows.values()) for slot, rows in stage["rows"].items()} if last else None
+
     async def handle(self, hass, _webhook_id, request):
         try:
             box = bytearray()
@@ -303,7 +338,10 @@ class Bridge:
                 return self._pair(box, now)
             data = unseal(self.key, REQUEST, box)
             validate_header(data, now)
+            paged = "active_page" in data or "active_lists" in data
             if "history" in data:
+                if paged:
+                    raise ValueError("mixed history and active pages")
                 return self._receive_history(data)
             catalog = validate_catalog(data.get("catalog"))
             if "history_v1" in data and type(data["history_v1"]) is not bool:
@@ -312,9 +350,14 @@ class Bridge:
                 raise ValueError("ack")
             selected = {k: name for k, name in self.selection.items() if k in catalog}
             policy_matches = data.get("policy") == self.policy
-            items = data.get("lists") if policy_matches else None
+            if paged and (not policy_matches or "active_page" not in data or data.get("active_lists") is None
+                          or "lists" in data or data.get("history_v1") is not True
+                          or data.get("active_paging_v1") is not True):
+                raise ValueError("active page negotiation")
+            # A legacy HA ignores active_lists, so it never sees a page as a complete snapshot.
+            items = data.get("active_lists" if paged else "lists") if policy_matches else None
             if items is not None:
-                items = validate_lists(items, selected)
+                items = validate_lists(items, selected, limit=ACTIVE_PAGE_SIZE if paged else MAX_ITEMS)
                 if items.keys() != selected.keys():
                     raise ValueError("partial scan")
                 if data.get("history_v1") is True and any(r["done"] for rows in items.values() for r in rows):
@@ -322,6 +365,15 @@ class Bridge:
             ts = data["ts"]
             if self.last is not None and ts <= self.last:
                 return response(b"", 409)
+            if paged:
+                items = self._stage_active(data, catalog, items)
+                if items is None:
+                    return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True,
+                        "active_paging_v1": True, "active_page_accepted": True}))
+            else:
+                if self.active_scan and ts <= self.active_scan["ts"]:
+                    return response(b"", 409)
+                self.active_scan = None
         except TimeoutError:
             return response(b"", 408)
         except (InvalidTag, ValueError, TypeError, OverflowError, RecursionError):
@@ -331,9 +383,12 @@ class Bridge:
             self.edit_v1 = False
         if data.get("move_v1") is not True or self.sid != data["sid"]:
             self.move_v1 = False
+        if self.sid != data["sid"] or data.get("active_paging_v1") is not True:
+            self.active_paging_v1 = False
         if items is not None:
             self.edit_v1 = data.get("edit_v1") is True
             self.move_v1 = data.get("move_v1") is True
+            self.active_paging_v1 = data.get("active_paging_v1") is True and data.get("history_v1") is True
         old_scope = self.history_scope
         scope = (data["sid"], self.policy)
         if policy_matches and data.get("history_v1") is True:
@@ -418,7 +473,7 @@ class Bridge:
                         or (operation != "complete_repeat" and candidate["recurring"])
                         or candidate["rev"] != cmd["rev"]
                         or (operation in ("move", "edit") and candidate["done"])
-                        or (operation == "move" and len(self.lists[destination]) >= MAX_ITEMS)):
+                        or (operation == "move" and self._at_legacy_capacity(destination))):
                         future.set_result(False)
                     else:
                         pending["sent"] = True
@@ -435,9 +490,12 @@ class Bridge:
                             repeat_command = cmd
                         else:
                             command = cmd
-        return response(seal(self.key, RESPONSE, {"rid": data["rid"], "paired": True,
-            "selection": sorted(selected), "policy": self.policy, "history_v1": True, "command": command,
-            "edit_command": edit_command, "move_command": move_command, "reopen_command": reopen_command, "repeat_command": repeat_command}))
+        reply = {"rid": data["rid"], "paired": True, "selection": sorted(selected), "policy": self.policy,
+                 "history_v1": True, "active_paging_v1": True, "command": command, "edit_command": edit_command,
+                 "move_command": move_command, "reopen_command": reopen_command, "repeat_command": repeat_command}
+        if paged:
+            reply["active_page_accepted"] = True
+        return response(seal(self.key, RESPONSE, reply))
 
 
 def _editor_list(hass, entity_id):
