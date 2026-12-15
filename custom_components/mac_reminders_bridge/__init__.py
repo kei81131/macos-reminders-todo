@@ -36,7 +36,16 @@ MOVE_SERVICE = "move_reminder"
 EDITOR_PANEL = "icloud-reminders"
 OPT_SHOW_EDITOR = "show_editor"
 OPT_SHOW_NATIVE_HISTORY = "show_native_history"
+OPT_ATTRIBUTE_LISTS = "attribute_lists"
 EDITOR_URL = f"/api/{DOMAIN}/editor.js"
+
+
+def _attribute_lists(options):
+    """Never treat a malformed preference (such as a single string) as opt-in."""
+    slots = options.get(OPT_ATTRIBUTE_LISTS, [])
+    if not isinstance(slots, (list, tuple)) or not all(isinstance(k, str) for k in slots):
+        return frozenset()
+    return frozenset(slots).intersection(options.get("names", {}))
 
 
 def now_ms():
@@ -84,6 +93,10 @@ class Bridge:
     @property
     def selection(self):
         return self.entry.options.get("names", {})
+
+    @property
+    def attribute_lists(self):
+        return _attribute_lists(self.entry.options)
 
     @property
     def writable(self):
@@ -571,7 +584,11 @@ async def async_setup(hass, _config):
 async def _async_setup_editor_options(hass, entry):
     """Apply UI visibility live; changes to list policy still reload the entry."""
     loaded_policy = entry.options.get("policy")
-    show_native_history = entry.options.get(OPT_SHOW_NATIVE_HISTORY) is True
+
+    def todo_settings(options):
+        return (options.get(OPT_SHOW_NATIVE_HISTORY) is True, _attribute_lists(options))
+
+    loaded_todo_settings = todo_settings(entry.options)
     registered = False
     unloaded = False
     reload_requested = False
@@ -596,16 +613,16 @@ async def _async_setup_editor_options(hass, entry):
             remove_panel()
 
     async def options_updated(hass, updated_entry):
-        nonlocal reload_requested, show_native_history
+        nonlocal reload_requested, loaded_todo_settings
         if unloaded or reload_requested:
             return
         if updated_entry.options.get("policy") != loaded_policy:
             reload_requested = True
             hass.config_entries.async_schedule_reload(updated_entry.entry_id)
         else:
-            show_history = updated_entry.options.get(OPT_SHOW_NATIVE_HISTORY) is True
-            if show_history != show_native_history:
-                show_native_history = show_history
+            current = todo_settings(updated_entry.options)
+            if current != loaded_todo_settings:
+                loaded_todo_settings = current
                 async_dispatcher_send(hass, SIGNAL)
             await apply_visibility()
 

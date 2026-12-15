@@ -19,8 +19,23 @@ def _completed_at(row):
     return datetime.fromtimestamp(row["completed_ms"] / 1000, timezone.utc)
 
 
+def _active_attributes(row, uid):
+    """Only expose the public fields; a due date is not an alarm."""
+    alarm = row.get("alarm")
+    return {
+        "subject": row["title"],
+        "todo_id": uid,
+        "status": "notStarted",
+        "completed": False,
+        "is_recurring": row["recurring"],
+        "due": row.get("due"),
+        "reminder": datetime.fromtimestamp(alarm / 1000, timezone.utc).isoformat() if alarm is not None else None,
+    }
+
+
 class PilotTodo(TodoListEntity):
     _attr_should_poll = False
+    _unrecorded_attributes = frozenset({"all_todos"})
 
     def __init__(self, bridge, slot, title):
         self.bridge, self.slot = bridge, slot
@@ -38,15 +53,25 @@ class PilotTodo(TodoListEntity):
                          | TodoListEntityFeature.SET_DUE_DATETIME_ON_ITEM)
         self._attr_supported_features = features
         self._attr_available = self.bridge.online and self.bridge.items_at is not None and self.slot in self.bridge.lists
-        self._attr_extra_state_attributes = {
+        attributes = {
             "mac_reminders_bridge": True,
             "mac_reminders_history_revision": self.bridge.history_revision,
             "mac_reminders_complete": self.slot in self.bridge.writable,
             "mac_reminders_move": self.bridge.move_v1 and self.slot in self.bridge.movable,
         }
-        self._attr_todo_items = [TodoItem(uid=occurrence_uid(item), summary=item["title"], due=parse_due(item.get("due")),
-            status=TodoItemStatus.COMPLETED if item["done"] else TodoItemStatus.NEEDS_ACTION)
-            for item in self.bridge.lists.get(self.slot, {}).values()]
+        expose = (self._attr_available and self.slot in self.bridge.selection
+                  and self.slot in self.bridge.attribute_lists)
+        if expose:
+            attributes["all_todos"] = []
+        todos = []
+        for row in self.bridge.lists.get(self.slot, {}).values():
+            uid = occurrence_uid(row)
+            todos.append(TodoItem(uid=uid, summary=row["title"], due=parse_due(row.get("due")),
+                                  status=TodoItemStatus.COMPLETED if row["done"] else TodoItemStatus.NEEDS_ACTION))
+            if expose and not row["done"]:
+                attributes["all_todos"].append(_active_attributes(row, uid))
+        self._attr_extra_state_attributes = attributes
+        self._attr_todo_items = todos
         if self._attr_available and self.slot in self.bridge.selection and self.bridge.show_native_history:
             self._attr_todo_items.extend(
                 TodoItem(uid=row["uid"], summary=row["title"], status=TodoItemStatus.COMPLETED,

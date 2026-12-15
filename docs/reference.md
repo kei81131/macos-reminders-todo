@@ -23,6 +23,28 @@
 - 任何一邊仍用舊版而未能協商分頁，每張清單仍限 **100 項**；最舊模式會將已完成亦計入。
 - 關閉側欄或完成紀錄顯示，唔會刪除任何 iCloud 資料。要停某張清單嘅同步同寫回，去 **Select iCloud lists** 取消選擇；HA 唔採用舊選擇版本嘅快照。
 
+## all_todos
+
+去整合設定 → **To-do list attributes**，勾選已同步清單再提交。每張清單預設關閉；取消勾選可即時關閉，唔影響同步或寫入權限。取消同步後再揀返同一張清單，亦要重新開啟。由 v0.7.0 升級只需更新 HA 整合並重啟 HA Core，唔使更新 Mac 或重新配對。
+
+開啟後，`todo.*` 實體嘅 `all_todos` 列出所有未完成事項，包括無日期同已過期項目。唔會混入已完成紀錄、備註或優先度。資料來自 HA 已收到嘅完整清單，唔會額外查詢 Mac。
+
+| 欄位 | 內容 |
+| --- | --- |
+| `subject`、`todo_id` | 標題及同 `todo.get_items` 一致嘅 UID。標題可重複；移動或下一期後要重新讀取 UID。 |
+| `status`、`completed` | 固定為 `notStarted` 同布林值 `false`。 |
+| `is_recurring` | 有冇重複規則；唔代表 HA 支援完成或移動該項。 |
+| `due` | 到期日期 `YYYY-MM-DD`、有時區嘅日期時間，或 `null`。 |
+| `reminder` | Mac 傳嚟最早嘅非地點絕對鬧鐘，以 UTC ISO 8601 表示。冇合資格鬧鐘就係 `null`，唔會用到期時間或午夜代替。 |
+
+喺 **Developer Tools → States** 查看。空清單係 `[]`；關閉、未收到完整資料或資料失效就冇呢個屬性。Template Sensor 可用以下 Availability Template，換成實際實體 ID，避免離線當成 0 項：
+
+```jinja
+{{ has_value('todo.example') and state_attr('todo.example', 'all_todos') is not none }}
+```
+
+**私隱**：有權讀取該實體嘅人同自動化都可以見到以上資料。整合已將 `all_todos` 設為 HA Recorder 唔記錄嘅屬性，但唔會阻止其他插件、Node-RED Debug 或自動化追蹤自行保留資料。大型清單會增加即時狀態傳輸量，只開啟有需要嘅清單。
+
 ## 私隱同網絡
 
 - 配對前唔傳清單名或內容。配對後 HA 會收到可辨認嘅 iCloud **清單名稱同雜湊識別碼**，但只接收你選中嘅清單內容，包括標題、日期／時間及狀態、同步所需識別資料同適用鬧鐘時間。**備註唔傳**。只讀 EventKit 辨認到嘅單一 `iCloud` CalDAV 來源，唔會自動讀其他帳戶。

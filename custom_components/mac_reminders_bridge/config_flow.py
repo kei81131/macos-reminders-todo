@@ -11,7 +11,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
-from . import DOMAIN, OPT_SHOW_EDITOR, OPT_SHOW_NATIVE_HISTORY
+from . import DOMAIN, OPT_ATTRIBUTE_LISTS, OPT_SHOW_EDITOR, OPT_SHOW_NATIVE_HISTORY
 from .protocol import MAX_LISTS
 
 
@@ -64,7 +64,9 @@ class BridgeOptions(config_entries.OptionsFlow):
     _token = None
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["pair", "lists", "sidebar", "native_history"])
+        return self.async_show_menu(step_id="init", menu_options=[
+            "pair", "lists", "sidebar", "native_history", "attributes",
+        ])
 
     async def async_step_sidebar(self, user_input=None):
         options = self.config_entry.options
@@ -81,6 +83,30 @@ class BridgeOptions(config_entries.OptionsFlow):
         return self.async_show_form(step_id="native_history", data_schema=vol.Schema({
             vol.Required(OPT_SHOW_NATIVE_HISTORY, default=options.get(OPT_SHOW_NATIVE_HISTORY) is True): selector.BooleanSelector(),
         }))
+
+    async def async_step_attributes(self, user_input=None):
+        entry = self.config_entry
+        bridge = entry.runtime_data
+        names = {slot: bridge.catalog.get(slot, name) for slot, name in bridge.selection.items()}
+        if not names:
+            return self.async_abort(reason="no_synced_lists")
+        errors = {}
+        if user_input is not None:
+            selected = user_input.get(OPT_ATTRIBUTE_LISTS, [])
+            if isinstance(selected, list) and all(isinstance(k, str) and k in names for k in selected):
+                return self.async_create_entry(title="", data={
+                    **entry.options, OPT_ATTRIBUTE_LISTS: sorted(set(selected)),
+                })
+            errors["base"] = "invalid_attribute_lists"
+        choices = [{"value": k, "label": f"{name} [{k[:6]}]"}
+                   for k, name in sorted(names.items(), key=lambda kv: (kv[1].casefold(), kv[0]))]
+        multi = selector.SelectSelector(selector.SelectSelectorConfig(
+            options=choices, multiple=True, mode=selector.SelectSelectorMode.LIST))
+        # Suggested (not required/defaulted) so the user can clear all selections.
+        enabled = sorted(bridge.attribute_lists)
+        return self.async_show_form(step_id="attributes", data_schema=vol.Schema({
+            vol.Optional(OPT_ATTRIBUTE_LISTS, description={"suggested_value": enabled}): multi,
+        }), errors=errors)
 
     async def async_step_pair(self, user_input=None):
         bridge = self.config_entry.runtime_data
@@ -110,6 +136,8 @@ class BridgeOptions(config_entries.OptionsFlow):
                 return self.async_create_entry(title="", data={
                     **entry.options,
                     "names": {slot: names[slot] for slot in slots},
+                    # Re-selecting a list later must not silently re-enable its attributes.
+                    OPT_ATTRIBUTE_LISTS: sorted(selected.intersection(bridge.attribute_lists)),
                     "write": slots,
                     "edit": slots.copy(),
                     "move": slots.copy(),

@@ -62,7 +62,8 @@ class StubConfigFlow:
         super().__init_subclass__(**kwargs)
 
 
-module("voluptuous", Schema=lambda s: s, Required=lambda key, default=None: (key, repr(default)))
+module("voluptuous", Schema=lambda s: s, Required=lambda key, default=None: (key, repr(default)),
+       Optional=lambda key, description: (key, repr(description["suggested_value"])))
 module("probatio", Schema=lambda s: s, Required=lambda s: s, All=lambda *a: a, Length=lambda **a: a)
 module("aiohttp", web=SimpleNamespace(Response=Response))
 module("homeassistant", config_entries=SimpleNamespace(ConfigFlow=StubConfigFlow, OptionsFlow=object))
@@ -92,7 +93,7 @@ module("homeassistant.exceptions", HomeAssistantError=HAError, ServiceValidation
 module("homeassistant.helpers", entity_registry=SimpleNamespace(),
        config_validation=SimpleNamespace(strict_entity_id=str),
        selector=SimpleNamespace(BooleanSelector=lambda: bool, SelectSelector=lambda config: config,
-                                SelectSelectorConfig=lambda **kwargs: kwargs, SelectSelectorMode=SimpleNamespace(DROPDOWN="dropdown")))
+                                SelectSelectorConfig=lambda **kwargs: kwargs, SelectSelectorMode=SimpleNamespace(DROPDOWN="dropdown", LIST="list")))
 module("homeassistant.helpers.network", NoURLAvailableError=HAError, get_url=lambda *_a, **_kw: "")
 module("homeassistant.helpers.service", async_register_admin_service=lambda *a: None)
 module("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a: None, async_dispatcher_connect=lambda *a: None)
@@ -1120,6 +1121,155 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HAError):
             await self.bridge.reopen(FIRST, UID, row["rev"])
         self.assertIsNone(self.bridge.pending)
+
+    async def test_attribute_options_live_and_independent_per_list(self):
+        self.setup_ready()
+        flow = self.list_options_flow()
+        flow.async_show_menu = lambda **kw: kw
+        self.assertIn("attributes", (await flow.async_step_init())["menu_options"])
+        opt = app.OPT_ATTRIBUTE_LISTS
+        self.entry.options.update({app.OPT_SHOW_NATIVE_HISTORY: True, "future_key": "retained"})
+        original = deepcopy(self.entry.options)
+        form = await flow.async_step_attributes()  # Also works with the Mac offline.
+        field = form["data_schema"][(opt, "[]")]
+        self.assertEqual({c["value"] for c in field["options"]}, {FIRST, SECOND})
+        self.assertTrue(field["multiple"])
+        self.assertEqual(field["mode"], "list")
+        self.assertEqual(self.entry.options, original)
+        self.entry.async_on_unload = Mock()
+        self.entry.add_update_listener = Mock()
+        self.hass.config_entries.async_schedule_reload = Mock()
+        await app._async_setup_editor_options(self.hass, self.entry)
+        listener = self.entry.add_update_listener.call_args.args[0]
+        await self.sync()
+        first, second = PilotTodo(self.bridge, FIRST, "First"), PilotTodo(self.bridge, SECOND, "Second")
+        self.assertNotIn("all_todos", first._attr_extra_state_attributes)
+        self.assertIn("all_todos", PilotTodo._unrecorded_attributes)
+        with patch.object(app, "async_dispatcher_send") as dispatch:
+            self.entry.options = await flow.async_step_attributes({opt: [FIRST, FIRST]})
+            self.assertEqual(self.entry.options, {**original, opt: [FIRST]})
+            self.assertIn((opt, repr([FIRST])), (await flow.async_step_attributes())["data_schema"])
+            await listener(self.hass, self.entry)
+            await listener(self.hass, self.entry)
+            dispatch.assert_called_once_with(self.hass, app.SIGNAL)
+            first._refresh()
+            second._refresh()
+            self.assertEqual(first._attr_extra_state_attributes["all_todos"][0]["todo_id"], UID)
+            self.assertNotIn("all_todos", second._attr_extra_state_attributes)
+            self.entry.options = await flow.async_step_attributes({opt: [SECOND]})
+            await listener(self.hass, self.entry)
+            first._refresh()
+            second._refresh()
+            self.assertNotIn("all_todos", first._attr_extra_state_attributes)
+            self.assertEqual(second._attr_extra_state_attributes["all_todos"], [])
+            self.assertEqual(second._attr_supported_features, 0)  # No write grant.
+            self.assertEqual((await flow.async_step_attributes({opt: []}))[opt], [])
+            self.entry.options = await flow.async_step_attributes({})  # Optional field cleared.
+            await listener(self.hass, self.entry)
+            second._refresh()
+            self.assertNotIn("all_todos", second._attr_extra_state_attributes)
+            self.assertEqual(dispatch.call_count, 3)
+        self.hass.config_entries.async_schedule_reload.assert_not_called()
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_attribute_options_reject_unsynced_ids_and_forget_removed_lists(self):
+        self.setup_ready()
+        await self.sync()
+        flow = self.list_options_flow()
+        opt = app.OPT_ATTRIBUTE_LISTS
+        for malformed in (FIRST, None, [FIRST, {}]):
+            with patch.dict(self.entry.options, {opt: malformed}):
+                entity = PilotTodo(self.bridge, FIRST, "First")
+                self.assertNotIn("all_todos", entity._attr_extra_state_attributes)
+        for invalid in ([THIRD], [FIRST, THIRD], FIRST, [None], None):
+            with self.subTest(invalid=invalid):
+                self.assertEqual((await flow.async_step_attributes({opt: invalid}))["errors"],
+                                 {"base": "invalid_attribute_lists"})
+        self.entry.options = await flow.async_step_attributes({opt: [FIRST, SECOND]})
+        self.entry.options = await flow.async_step_lists({"selected": [SECOND, THIRD]})
+        self.assertEqual(self.bridge.attribute_lists, {SECOND})
+        self.assertNotIn("all_todos", PilotTodo(self.bridge, FIRST, "Removed")._attr_extra_state_attributes)
+        self.entry.options = await flow.async_step_lists({"selected": [FIRST, SECOND]})
+        self.assertEqual(self.bridge.attribute_lists, {SECOND})
+        self.entry.options = await flow.async_step_lists({"selected": []})
+        self.assertFalse(self.bridge.attribute_lists)
+        self.assertEqual((await flow.async_step_attributes())["reason"], "no_synced_lists")
+
+    async def test_all_todos_allowlist_and_alarm_is_independent_from_due(self):
+        self.setup_ready()
+        self.entry.options[app.OPT_ATTRIBUTE_LISTS] = [FIRST]
+        reminder = datetime.fromisoformat("2026-12-15T09:30:00.123+00:00")
+        timed = dict(self.item, title="買牛奶購物車", due="2026-12-15T18:00:00+08:00",
+                     alarm=round(reminder.timestamp() * 1000), notes="private", priority=1)
+        plain = {k: v for k, v in self.item.items() if k not in ("alarm", "due")}
+        rows = [timed, dict(plain, uid="1" * 64), dict(plain, uid="2" * 64, due="2020-01-01"),
+                dict(plain, uid="3" * 64, due="2032-01-01T23:59:00Z", recurring=True),
+                dict(plain, uid="4" * 64, alarm=0), dict(timed, uid="5" * 64, done=True)]
+        self.assertEqual((await self.sync(lists={FIRST: rows, SECOND: []}))[0], 200)
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        active = entity._attr_extra_state_attributes["all_todos"]
+        self.assertEqual(len(entity._attr_todo_items), 6)  # Includes legacy completed items.
+        self.assertEqual(len(active), 5)
+        self.assertEqual(active[0], {"subject": "買牛奶購物車", "todo_id": UID, "status": "notStarted",
+                                    "completed": False, "is_recurring": False, "due": timed["due"],
+                                    "reminder": reminder.isoformat()})
+        self.assertEqual([row["due"] for row in active[1:4]], [None, "2020-01-01", "2032-01-01T23:59:00Z"])
+        self.assertTrue(all(row["reminder"] is None for row in active[1:4]))
+        self.assertTrue(active[3]["is_recurring"])
+        self.assertEqual(active[4]["reminder"], "1970-01-01T00:00:00+00:00")
+        self.assertEqual(json.loads(json.dumps(active)), active)
+        with patch.object(app, "async_dispatcher_send") as dispatch:
+            rows[0] = dict(timed, alarm=None)
+            await self.sync(lists={FIRST: rows, SECOND: []})
+            dispatch.assert_called_once_with(self.hass, app.SIGNAL)
+        entity._refresh()
+        self.assertIsNone(entity._attr_extra_state_attributes["all_todos"][0]["reminder"])
+        self.assertEqual(active[0]["reminder"], reminder.isoformat())  # No mutation of previous state.
+
+    async def test_all_todos_uses_native_occurrence_id_and_never_includes_history(self):
+        self.item = self.daily_item()
+        await self.start_history()
+        self.entry.options.update({app.OPT_ATTRIBUTE_LISTS: [FIRST], app.OPT_SHOW_NATIVE_HISTORY: True})
+        self.assertEqual((await self.post_history([self.history_row("6" * 64)]))[0], 200)
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        self.assertEqual(len(entity._attr_todo_items), 2)
+        active = entity._attr_extra_state_attributes["all_todos"]
+        self.assertEqual(len(active), 1)
+        self.assertTrue(active[0]["is_recurring"])
+        previous = active[0]["todo_id"]
+        self.assertNotEqual(previous, UID)
+        self.assertEqual(previous, entity._attr_todo_items[0].uid)
+        self.item.update(due="2026-12-12T06:00:00Z", repeat_next_ms=self.item["repeat_next_ms"] + 86_400_000)
+        await self.sync(history_v1=True)
+        entity._refresh()
+        self.assertNotEqual(previous, entity._attr_extra_state_attributes["all_todos"][0]["todo_id"])
+
+    async def test_all_todos_complete_pages_only_expiry_recovery_and_removed_list(self):
+        self.setup_ready()
+        self.entry.options[app.OPT_ATTRIBUTE_LISTS] = [FIRST]
+        entity = PilotTodo(self.bridge, FIRST, "Test")
+        rows = self.active_rows(137)
+        for i, row in enumerate(rows):
+            row["title"] = f"同名事項 {i % 2}"
+        for offset in (0, 50):
+            self.assertEqual((await self.active_page(rows[offset:offset + 50], offset=offset))[0], 200)
+            entity._refresh()
+            self.assertNotIn("all_todos", entity._attr_extra_state_attributes)
+        self.assertEqual((await self.active_page(rows[100:], offset=100, last=True))[0], 200)
+        entity._refresh()
+        self.assertEqual([item["todo_id"] for item in entity._attr_extra_state_attributes["all_todos"]],
+                         [row["uid"] for row in rows])
+        with patch.object(app.time, "monotonic", return_value=self.bridge.received + 30):
+            self.bridge.refresh_availability()
+        entity._refresh()
+        self.assertFalse(entity._attr_available)
+        self.assertNotIn("all_todos", entity._attr_extra_state_attributes)
+        await self.sync()
+        entity._refresh()
+        self.assertEqual(len(entity._attr_extra_state_attributes["all_todos"]), 1)
+        await self.sync(catalog={SECOND: "Other"}, lists={SECOND: []})
+        entity._refresh()
+        self.assertNotIn("all_todos", entity._attr_extra_state_attributes)
 
     async def test_native_history_option_is_independent_and_updates_existing_entities(self):
         self.setup_ready()  # No Mac connection needed to configure it.
