@@ -86,6 +86,18 @@ def occurrence_uid(row):
     return sha256(f"daily-occurrence:{row['uid']}:{due}".encode()).hexdigest()
 
 
+def route_token(row):
+    """Bind automation to this occurrence and revision, including edits to title/alarm."""
+    if "repeat_next_ms" not in row or row.get("alarm") is None:
+        return None
+    return sha256(f"route-v1:{occurrence_uid(row)}:{row['rev']}:{row['alarm']}".encode()).hexdigest()
+
+
+def route_window(alarm, now):
+    # Same minute-aligned window as the count sensors; never duplicate a fired alarm.
+    return type(alarm) is int and now < alarm < (now // 60_000 + 11) * 60_000
+
+
 def repeat_completion_matches(row, before, completed_uid):
     if (not row or row["done"] or "repeat_next_ms" not in row or row["rev"] == before["rev"]
         or row["title"] != before["title"] or not valid_id(completed_uid) or completed_uid == before["uid"]):
@@ -177,8 +189,9 @@ def validate_active_page(page, lists):
 def valid_ack(value):
     return (isinstance(value, dict) and _match(REQ_ID, value.get("id")) and type(value.get("saved")) is bool
             and not {"moved_uid", "completed_uid"} <= value.keys()
+            and ("copied_uid" not in value or ("completed_uid" in value and value["copied_uid"] != value["completed_uid"]))
             and all(value["saved"] and valid_id(value[field])
-                    for field in ("moved_uid", "completed_uid") if field in value))
+                    for field in ("moved_uid", "completed_uid", "copied_uid") if field in value))
 
 
 def validate_history(page, ts):

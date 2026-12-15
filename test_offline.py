@@ -1075,6 +1075,194 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         return {**self.item, "recurring": True, "due": "2026-12-11T06:00:00Z",
                 "repeat_next_ms": int(datetime(2026, 12, 12, 6, tzinfo=timezone.utc).timestamp()) * 1000}
 
+    async def route_setup(self, *, existing=False):
+        self.setup_ready()
+        self.entry.options.update(move=[FIRST, SECOND], edit=[SECOND], attribute_lists=[FIRST])
+        self.caps = dict(history_v1=True, active_paging_v1=True, move_v1=True, edit_v1=True, route_repeat_v1=True)
+        due = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=7)
+        tomorrow = due + timedelta(days=1)
+        self.item = dict(self.item, title="交表工作", recurring=True, due=due.isoformat(),
+                         alarm=int(due.timestamp() - 120) * 1000, repeat_next_ms=int(tomorrow.timestamp()) * 1000)
+        self.copy = dict(uid="6" * 64, rev="7" * 64, title="交表", recurring=False, done=False,
+                         alarm=self.item["alarm"], due=due.astimezone(timezone(timedelta(hours=8))).isoformat())
+        self.after = dict(self.item, due=tomorrow.isoformat(), rev="4" * 64,
+                          alarm=self.item["alarm"] + 86_400_000, repeat_next_ms=self.item["repeat_next_ms"] + 86_400_000)
+        self.initial = {FIRST: [self.item], SECOND: [self.copy] if existing else []}
+        self.assertEqual((await self.sync(**self.caps, lists=self.initial))[0], 200)
+        public = PilotTodo(self.bridge, FIRST, "Repeat")._attr_extra_state_attributes["all_todos"][0]
+        self.route_args = (FIRST, SECOND, public["todo_id"], public["repeat_route_token"], "交表")
+        self.assertNotEqual(public["todo_id"], UID)
+        self.assertNotIn(self.item["rev"], public.values())
+
+    async def queue_route(self):
+        task = asyncio.create_task(self.bridge.route_repeat(*self.route_args))
+        await asyncio.sleep(0)
+        self.assertIsNotNone(self.bridge.pending)
+        return task
+
+    async def test_route_dispatches_once_and_confirms_copy_completed_and_next(self):
+        await self.route_setup()
+        task = await self.queue_route()
+        with self.assertRaisesRegex(HAError, "in progress"):
+            await self.bridge.route_repeat(*self.route_args)
+        reply = (await self.sync(**self.caps))[1]
+        cmd = reply["route_repeat_command"]
+        self.assertEqual((cmd["uid"], cmd["destination"], cmd["new_title"], cmd["alarm_ms"], cmd["next_ms"]),
+                         (UID, SECOND, "交表", self.item["alarm"], self.item["repeat_next_ms"]))
+        self.assertTrue(all(reply[k] is None for k in ("command", "edit_command", "move_command", "repeat_command",
+                                                        "move_rename_command", "reopen_command")))
+        self.assertNotIn("route_repeat_command", (await self.sync(**self.caps))[1])
+        ack = dict(id=cmd["id"], saved=True, completed_uid="9" * 64, copied_uid=self.copy["uid"])
+        await self.sync(**self.caps, lists={FIRST: [self.after], SECOND: [self.copy]}, ack=ack)
+        await task
+        with self.assertRaises(HAError):
+            await self.bridge.route_repeat(*self.route_args)
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_route_rejects_stale_selection_capability_and_edits_before_delivery(self):
+        for field in ("policy", "edit", "write", "move", "attribute_lists", "route_repeat_v1", "sid", "rev", "title", "alarm"):
+            with self.subTest(field=field):
+                await self.route_setup()
+                task = await self.queue_route()
+                if field in ("policy", "edit", "write", "move", "attribute_lists"):
+                    self.entry.options[field] = "changed" if field == "policy" else []
+                elif field == "sid":
+                    self.caps[field] = "8" * 32
+                elif field == "route_repeat_v1":
+                    self.caps.pop(field)
+                else:
+                    self.item[field] = {"rev": "0" * 64, "title": "交表出門口", "alarm": app.now_ms() - 1}[field]
+                reply = (await self.sync(**self.caps))[1]
+                self.assertNotIn("route_repeat_command", reply)
+                self.assertIsNone(reply["repeat_command"])
+                with self.assertRaises(HAError):
+                    await task
+
+    async def test_route_no_false_success_for_partial_result_or_existing_copy(self):
+        for bad in ("copy_only", "no_copy", "wrong_title", "wrong_alarm", "wrong_due", "recurring_copy", "next_alarm",
+                    "next_title", "existing", "missing_proof", "saved_false"):
+            with self.subTest(bad=bad):
+                await self.route_setup(existing=bad == "existing")
+                task = await self.queue_route()
+                cmd = (await self.sync(**self.caps, lists=self.initial))[1]["route_repeat_command"]
+                ack = dict(id=cmd["id"], saved=True, completed_uid="9" * 64, copied_uid=self.copy["uid"])
+                if bad == "wrong_title": self.copy["title"] = "not the copy"
+                if bad == "wrong_alarm": self.copy["alarm"] += 1000
+                if bad == "wrong_due": self.copy["due"] = "2026-12-12"
+                if bad == "recurring_copy": self.copy["recurring"] = True
+                if bad == "next_alarm": self.after["alarm"] = None
+                if bad == "next_title": self.after["title"] = "交表"
+                if bad == "missing_proof": ack.pop("copied_uid")
+                if bad == "saved_false": ack = dict(id=cmd["id"], saved=False)
+                state = {FIRST: [self.item if bad == "copy_only" else self.after],
+                         SECOND: [] if bad == "no_copy" else [self.copy]}
+                self.assertEqual((await self.sync(**self.caps, lists=state, ack=ack))[0], 200)
+                with self.assertRaisesRegex(HAError, "check both lists|Check both lists"):
+                    await task
+                self.assertIsNone(self.bridge.pending)
+
+    async def test_route_and_tt1_same_minute_recheck_after_one_confirmed_action(self):
+        for first, outcome in (("move", "ok"), ("route", "ok"), ("move", "edited"), ("route", "failed")):
+            with self.subTest(first=first, outcome=outcome):
+                await self.route_setup()
+                plain = dict(self.copy, uid="8" * 64, title="other")
+                state = {FIRST: [self.item], SECOND: [plain]}
+                await self.sync(**self.caps, lists=state)
+                move = lambda: self.bridge.move(SECOND, FIRST, plain["uid"])
+                route = lambda: self.bridge.route_repeat(*self.route_args)
+                one, two = (move, route) if first == "move" else (route, move)
+                a = asyncio.create_task(one())
+                await asyncio.sleep(0)
+                b = asyncio.create_task(two())
+                await asyncio.sleep(0)
+                self.assertFalse(b.done())
+                for index, kind in enumerate((first, "move" if first == "route" else "route")):
+                    task = (a, b)[index]
+                    if index and outcome != "ok":
+                        with self.assertRaises(HAError):
+                            await task
+                        break
+                    if index:
+                        for _ in range(10):
+                            if self.bridge.pending or task.done(): break
+                            await asyncio.sleep(0)
+                    cmd = (await self.sync(**self.caps, lists=state))[1]["move_command" if kind == "move" else "route_repeat_command"]
+                    if outcome == "failed":
+                        ack = dict(id=cmd["id"], saved=False)
+                    elif kind == "move":
+                        ack = dict(id=cmd["id"], saved=True, moved_uid=plain["uid"])
+                        state[SECOND].remove(plain)
+                        state[FIRST].append(plain)
+                        if outcome == "edited": state[FIRST][0] = dict(self.item, rev="1" * 64)
+                    else:
+                        ack = dict(id=cmd["id"], saved=True, copied_uid=self.copy["uid"], completed_uid="9" * 64)
+                        state[FIRST][0] = self.after
+                        state[SECOND].append(self.copy)
+                    await self.sync(**self.caps, lists=state, ack=ack)
+                    if outcome == "failed":
+                        with self.assertRaises(HAError):
+                            await task
+                    else:
+                        await task
+                self.assertIsNone(self.bridge.pending)
+
+    async def test_route_input_and_clock_guards(self):
+        await self.route_setup()
+        now = 123 * 60_000 + 25_000
+        self.assertFalse(app.route_window(now, now))
+        self.assertTrue(app.route_window(134 * 60_000 - 1, now))
+        self.assertFalse(app.route_window(134 * 60_000, now))
+        self.assertFalse(app.route_window(None, now))
+        for index, bad in ((0, SECOND), (1, THIRD), (2, UID), (3, "0" * 64), (4, "其他"), (4, ""), (4, "交表\n")):
+            args = list(self.route_args)
+            args[index] = bad
+            with self.assertRaises(HAError):
+                await self.bridge.route_repeat(*args)
+        previous = self.route_args
+        self.item.update(title="交表出門口", rev="5" * 64)
+        await self.sync(**self.caps)
+        with self.assertRaises(HAError):
+            await self.bridge.route_repeat(*previous)
+        for bad in (dict(recurring=True, alarm=123), dict(self.item, alarm=None)):
+            self.assertIsNone(app.route_token(bad))
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_route_admin_service_and_same_entry_required(self):
+        await self.route_setup()
+        self.entry.runtime_data = self.bridge
+        self.entry.state = app.ConfigEntryState.LOADED
+        entities = {key: SimpleNamespace(platform=app.DOMAIN, domain="todo", disabled_by=None,
+                                        config_entry_id="mac", unique_id=slot)
+                    for key, slot in (("todo.repeat", FIRST), ("todo.work", SECOND))}
+        self.hass.config_entries.async_get_entry = {"mac": self.entry}.get
+        call = SimpleNamespace(data=dict(source="todo.repeat", destination="todo.work", item=self.route_args[2],
+                                         repeat_route_token=self.route_args[3], new_title="交表"))
+        with patch.object(app.er, "async_get", return_value=SimpleNamespace(async_get=entities.get), create=True), \
+             patch.object(app, "async_register_admin_service") as register, \
+             patch.object(self.bridge, "route_repeat", new_callable=AsyncMock) as route:
+            await app.async_setup(self.hass, {})
+            handler, = [c.args[3] for c in register.call_args_list if c.args[1:3] == (app.DOMAIN, "route_repeat")]
+            await handler(call)
+            route.assert_awaited_once_with(*self.route_args)
+            entities["todo.work"].config_entry_id = "other"
+            with self.assertRaises(HAError):
+                await handler(call)
+            route.assert_awaited_once()
+
+    async def test_route_invalid_ack_or_capability_and_page_changes(self):
+        await self.route_setup()
+        ack = dict(id="1" * 32, saved=True, copied_uid=self.copy["uid"])
+        for invalid in (ack, dict(ack, completed_uid=ack["copied_uid"]), dict(ack, completed_uid=UID, moved_uid=UID)):
+            self.assertEqual((await self.sync(**self.caps, ack=invalid))[0], 400)
+        self.assertEqual((await self.sync(route_repeat_v1=1))[0], 400)
+        self.assertEqual((await self.active_page(self.active_rows(50), **self.caps))[0], 200)
+        self.caps.pop("route_repeat_v1")
+        self.assertEqual((await self.active_page([self.item], offset=50, last=True, **self.caps))[0], 400)
+        await self.sync(**self.caps)
+        self.assertNotIn("repeat_route_token", PilotTodo(self.bridge, FIRST, "R")._attr_extra_state_attributes["all_todos"][0])
+        with self.assertRaises(HAError):
+            await self.bridge.route_repeat(*self.route_args)
+
     async def test_daily_completion_uses_occurrence_uid_and_dedicated_verified_ack(self):
         self.item = self.daily_item()
         await self.start_history()

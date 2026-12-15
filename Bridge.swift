@@ -71,8 +71,9 @@ private struct Row: Encodable {
     let repeat_next_ms: Int64?
 }
 private struct Ack: Encodable {
-    let id: String; let saved: Bool; let moved_uid: String?; let completed_uid: String?
-    init(id: String, saved: Bool, moved_uid: String? = nil, completed_uid: String? = nil) {
+    let id: String; let saved: Bool; let moved_uid: String?; let completed_uid: String?; let copied_uid: String?
+    init(id: String, saved: Bool, moved_uid: String? = nil, copied_uid: String? = nil, completed_uid: String? = nil) {
+        self.copied_uid = copied_uid
         self.id = id; self.saved = saved; self.moved_uid = moved_uid; self.completed_uid = completed_uid
     }
 }
@@ -96,6 +97,7 @@ private struct Snapshot: Encodable {
     let active_paging_v1: Bool?
     let active_page: ActivePage?
     let active_lists: [String: [Row]]?
+    let route_repeat_v1 = true
     let v = 2; let edit_v1 = true; let move_v1 = true; let move_rename_v1 = true; let history_capable_v1 = true
     let history_v1: Bool?
     let ts: Int64; let rid: String; let sid: String
@@ -164,6 +166,68 @@ private struct RepeatCommand: Decodable {
         next_ms = try decoder.container(keyedBy: CodingKeys.self).decode(Int64.self, forKey: .next_ms)
     }
 }
+private struct RouteCommand: Decodable {
+    let occurrence: RepeatCommand
+    let destination: String
+    let new_title: String
+    let alarm_ms: Int64
+    enum CodingKeys: String, CodingKey { case destination, new_title, alarm_ms }
+    init(from decoder: Decoder) throws {
+        occurrence = try RepeatCommand(from: decoder)
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        destination = try fields.decode(String.self, forKey: .destination)
+        new_title = try fields.decode(String.self, forKey: .new_title)
+        alarm_ms = try fields.decode(Int64.self, forKey: .alarm_ms)
+    }
+    func permits(_ title: String, now: Int64) -> Bool {
+        let command = occurrence.request
+        return command.slot != destination && MoveRenameCommand.validTitle(new_title)
+            && title.unicodeScalars.count <= 180 && title.hasPrefix(new_title)
+            && command.expires > now && command.expires <= now + 13_000
+            && now < alarm_ms && alarm_ms < (now / 60_000 + 11) * 60_000
+    }
+}
+
+// The same series can be visible to several HA instances. Reserve before save,
+// not after ACK. No title, notes, destination, pairing key or pending write is stored.
+private func claimRoute(in directory: URL, uid: String, due: Int64) -> Bool {
+    let file = directory.appendingPathComponent("repeat-claims-v1.json")
+    let lock = open(directory.appendingPathComponent("repeat-claims-v1.lock").path,
+                    O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    guard lock >= 0 else { return false }
+    defer { close(lock) }
+    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return false }
+    let fm = FileManager.default
+    do {
+        var claims: [String: Int64] = [:]
+        if fm.fileExists(atPath: file.path) {
+            guard try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular else { return false }
+            claims = try JSONDecoder().decode([String: Int64].self, from: Data(contentsOf: file))
+        }
+        let now = ms(), key = hash("daily|\(uid)|\(due)")
+        // After the due day the existing daily-completion rules also reject the occurrence.
+        claims = claims.filter { $0.value > now }
+        guard claims[key] == nil else { return false }
+        claims[key] = max(now, due) + 2 * 86_400_000
+        try JSONEncoder().encode(claims).write(to: file, options: .atomic)
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return fsync(fd) == 0
+    } catch { return false }
+}
+
+private struct RouteProof {
+    let route: RouteCommand
+    let uid: String
+    let due: String
+
+    func matches(_ row: Row) -> Bool {
+        row.uid == uid && row.title == route.new_title && !row.done && !row.recurring
+            && row.due == due && row.alarm == route.alarm_ms
+    }
+}
+
 private struct ReopenCommand: Decodable {
     let request: Command
     let completed_ms: Int64
@@ -178,6 +242,7 @@ private struct Reply: Decodable {
     let active_page_accepted: Bool?
     let reopen_command: ReopenCommand?
     let repeat_command: RepeatCommand?
+    let route_repeat_command: RouteCommand?
     let move_rename_command: MoveRenameCommand?
     let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
     let history_v1: Bool?
@@ -192,12 +257,18 @@ private struct DailySchedule {
     let alarm: Alarm
 
     init?(_ item: EKReminder) {
-        guard !item.isCompleted, let rules = item.recurrenceRules, rules.count == 1,
+        self.init(completed: item.isCompleted, rules: item.recurrenceRules,
+                  components: item.dueDateComponents, alarms: item.alarms ?? [])
+    }
+
+    // The offline probe can check exactly the same rules without opening an EventKit store.
+    init?(completed: Bool, rules: [EKRecurrenceRule]?, components: DateComponents?, alarms: [EKAlarm]) {
+        guard !completed, let rules = rules, rules.count == 1,
               let rule = rules.first, rule.frequency == .daily, rule.interval == 1, rule.recurrenceEnd == nil,
               rule.daysOfTheWeek?.isEmpty != false, rule.daysOfTheMonth?.isEmpty != false,
               rule.daysOfTheYear?.isEmpty != false, rule.weeksOfTheYear?.isEmpty != false,
               rule.monthsOfTheYear?.isEmpty != false, rule.setPositions?.isEmpty != false,
-              let parts = item.dueDateComponents, let y = parts.year, (1970...9998).contains(y),
+              let parts = components, let y = parts.year, (1970...9998).contains(y),
               parts.month != nil, parts.day != nil, let hour = parts.hour, let minute = parts.minute,
               (parts.nanosecond ?? 0) == 0 else { return nil }
         var cal = parts.calendar ?? Calendar(identifier: .gregorian)
@@ -207,7 +278,6 @@ private struct DailySchedule {
               cal.component(.hour, from: due) == hour, cal.component(.minute, from: due) == minute,
               due.timeIntervalSince1970 >= 0,
               cal.component(.hour, from: next) == hour, cal.component(.minute, from: next) == minute else { return nil }
-        let alarms = item.alarms ?? []
         guard alarms.count <= 1 else { return nil }
         if let first = alarms.first {
             guard first.structuredLocation == nil else { return nil }
@@ -530,7 +600,18 @@ private final class Pilot {
                 self.historyReady = !changed && newMode
                 if changed { self.historyDirty = true }
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
-                if let rename = reply.move_rename_command {
+                if let route = reply.route_repeat_command {
+                    let command = route.occurrence.request
+                    if !changed, newMode, self.activePaging, lists != nil, reply.repeat_command == nil,
+                       reply.command == nil, reply.edit_command == nil, reply.move_command == nil,
+                       reply.move_rename_command == nil, reply.reopen_command == nil,
+                       self.selected.contains(command.slot), self.selected.contains(route.destination) {
+                        self.routeRepeat(config, route)
+                    } else {
+                        if changed { self.again = true }
+                        self.finish(config)
+                    }
+                } else if let rename = reply.move_rename_command {
                     // Never fall through to move-only (or another write) for a combined command.
                     if !changed, lists != nil, reply.command == nil, reply.edit_command == nil, reply.move_command == nil,
                        reply.reopen_command == nil, reply.repeat_command == nil,
@@ -736,19 +817,81 @@ private final class Pilot {
         }
     }
 
-    private func completeRepeat(_ config: Pairing, _ operation: RepeatCommand) {
+    // Two distinct saves, never a move. Only a fresh read of the exact new UID
+    // and the unchanged original may unlock completion. Never delete or retry a copy.
+    private func routeRepeat(_ config: Pairing, _ route: RouteCommand) {
+        let command = route.occurrence.request
+        func reject(_ reason: String) {
+            ack = Ack(id: command.id, saved: false)
+            log("ROUTE STOPPED: " + reason)
+            again = true; finish(config)
+        }
+        guard historyMode, activePaging, command.slot != route.destination,
+              EKEventStore.authorizationStatus(for: .reminder) == .authorized,
+              let lists = calendars(), let source = lists[command.slot], let target = lists[route.destination],
+              source.allowsContentModifications, target.allowsContentModifications else { reject("list not writable"); return }
+        fetch([source, target]) { items in
+            guard let items = items, let lists = self.calendars(), let from = lists[command.slot],
+                  let to = lists[route.destination], from.allowsContentModifications, to.allowsContentModifications,
+                  let original = items.first(where: {
+                      $0.calendar.calendarIdentifier == from.calendarIdentifier && hash($0.calendarItemIdentifier) == command.uid
+                  }), self.row(original).rev == command.rev, let due = self.due(original),
+                  let schedule = DailySchedule(original), ms(schedule.next) == route.occurrence.next_ms,
+                  schedule.canComplete(at: Date()), let alarm = original.alarms?.first, alarm.type == .display,
+                  let instant = alarm.absoluteDate, ms(instant) == route.alarm_ms,
+                  route.permits(original.title ?? "", now: ms()) else { reject("stale or unsupported daily alarm"); return }
+            let existing = items.filter { $0.calendar.calendarIdentifier == to.calendarIdentifier }
+            guard !existing.contains(where: { item in
+                item.title == route.new_title && self.due(item) == due && self.row(item).alarm == route.alarm_ms
+            }) else { reject("matching destination already exists"); return }
+            let copy = EKReminder(eventStore: self.store)
+            copy.calendar = to
+            copy.title = route.new_title
+            copy.dueDateComponents = original.dueDateComponents
+            copy.alarms = [EKAlarm(absoluteDate: instant)]
+            guard EKEventStore.authorizationStatus(for: .reminder) == .authorized,
+                  claimRoute(in: root, uid: command.uid, due: ms(schedule.due)) else {
+                reject("already attempted or cannot reserve occurrence; check both lists"); return
+            }
+            guard route.permits(original.title ?? "", now: ms()) else { reject("expired before copy"); return }
+            do { try self.store.save(copy, commit: true) }
+            catch { self.store.reset(); reject("copy not confirmed; check both lists"); return }
+            let createdID = copy.calendarItemIdentifier
+            guard !createdID.isEmpty else {
+                self.store.reset(); reject("missing copy ID; check both lists"); return
+            }
+            let proof = RouteProof(route: route, uid: hash(createdID), due: due)
+            guard proof.uid != command.uid, !existing.contains(where: { hash($0.calendarItemIdentifier) == proof.uid }) else {
+                self.store.reset(); reject("ambiguous copy; check both lists"); return
+            }
+            self.store.reset()
+            self.completeRepeat(config, route.occurrence, copy: proof)
+        }
+    }
+
+    private func completeRepeat(_ config: Pairing, _ operation: RepeatCommand, copy: RouteProof? = nil) {
         let command = operation.request
         func report(_ proof: String? = nil) {
-            ack = Ack(id: command.id, saved: proof != nil, completed_uid: proof)
+            ack = Ack(id: command.id, saved: proof != nil, copied_uid: proof == nil ? nil : copy?.uid, completed_uid: proof)
             historyDirty = true
-            log(proof != nil ? "SAVED: daily occurrence and next schedule verified." :
-                "UNCONFIRMED: daily completion rejected or not verified; check Apple Reminders before retrying.")
+            if copy != nil {
+                log(proof == nil ? "ROUTE UNCONFIRMED: copy may exist; check both lists and next occurrence. No retry."
+                                 : "ROUTED: copy, completion and next schedule verified locally.")
+            } else {
+                log(proof != nil ? "SAVED: daily occurrence and next schedule verified." :
+                    "UNCONFIRMED: daily completion rejected or not verified; check Apple Reminders before retrying.")
+            }
             again = true; finish(config)
         }
         guard historyMode, command.expires > ms(), command.expires <= ms() + 13_000,
               EKEventStore.authorizationStatus(for: .reminder) == .authorized,
               let list = calendars()?[command.slot], list.allowsContentModifications else { report(); return }
-        fetch([list]) { items in
+        var verifyLists = [list]
+        if let copy = copy {
+            guard let target = calendars()?[copy.route.destination], target.allowsContentModifications else { report(); return }
+            verifyLists.append(target)
+        }
+        fetch(verifyLists) { items in
             guard command.expires > ms(), EKEventStore.authorizationStatus(for: .reminder) == .authorized,
                   let current = self.calendars()?[command.slot], current.allowsContentModifications,
                   current.calendarIdentifier == list.calendarIdentifier,
@@ -757,6 +900,15 @@ private final class Pilot {
                   self.row(item).rev == command.rev, ms(schedule.next) == operation.next_ms else { report(); return }
             let started = Date()
             guard schedule.canComplete(at: started) else { report(); return }
+            if let copy = copy {
+                guard copy.route.permits(item.title ?? "", now: ms()),
+                      let target = self.calendars()?[copy.route.destination], target.allowsContentModifications,
+                      let result = items?.first(where: { hash($0.calendarItemIdentifier) == copy.uid }),
+                      result.calendar.calendarIdentifier == target.calendarIdentifier,
+                      copy.matches(self.row(result)), result.alarms?.count == 1,
+                      result.alarms?.first?.type == .display, result.alarms?.first?.structuredLocation == nil
+                      else { report(); return }
+            }
             // Ignore a retransmitted/stale occurrence while EventKit publishes a save.
             // A newly displayed occurrence has a different due instant and is not blocked.
             let attempt = "\(command.slot)|\(command.uid)|\(ms(schedule.due))"
@@ -982,26 +1134,42 @@ if args.count == 2 && args[1] == "--self-test" {
           let activeWire = (try? JSONSerialization.jsonObject(with: activeJSON)) as? [String: Any],
           activeWire["active_lists"] != nil, activeWire["lists"] == nil,
           ((activeJSON.count + 28 + 2) / 3) * 4 <= maxBox else { exit(1) }
+    let routingJSON = #"{"rid":"test","paired":true,"route_repeat_command":{"id":"op","slot":"one","destination":"two","uid":"item","rev":"revision","expires":10000,"next_ms":86402000,"new_title":"交表","alarm_ms":2000}}"#
+    guard let decodedRoute = try? JSONDecoder().decode(Reply.self, from: Data(routingJSON.utf8)),
+          let routing = decodedRoute.route_repeat_command, decodedRoute.repeat_command == nil,
+          decodedRoute.command == nil, routing.occurrence.next_ms == 86402000,
+          routing.permits("交表工作", now: 1000), !routing.permits("其他工作", now: 1000),
+          !routing.permits("交表工作", now: 2000), !routing.permits("交表工作", now: 11000),
+          activeWire["route_repeat_v1"] as? Bool == true else { exit(1) }
+    let checkCopy = RouteProof(route: routing, uid: demo, due: "test")
+    func sampleCopy(done: Bool = false, repeatRule: Bool = false, alarm: Int64 = 2000) -> Row {
+        Row(uid: demo, rev: demo, title: "交表", done: done, recurring: repeatRule, due: "test", alarm: alarm, repeat_next_ms: nil)
+    }
+    guard checkCopy.matches(sampleCopy()), !checkCopy.matches(sampleCopy(done: true)),
+          !checkCopy.matches(sampleCopy(repeatRule: true)), !checkCopy.matches(sampleCopy(alarm: 3000)) else { exit(1) }
+    let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("route-selftest-" + rid(), isDirectory: true)
+    try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    guard claimRoute(in: sandbox, uid: demo, due: 123), !claimRoute(in: sandbox, uid: demo, due: 123),
+          claimRoute(in: sandbox, uid: demo, due: 124) else { exit(1) }
+    try FileManager.default.removeItem(at: sandbox)
+    print("PASS: daily route wire, expiry, copy fields and persistent occurrence reservation (synthetic only)")
     let repeatJSON = #"{"rid":"test","paired":true,"history_v1":true,"repeat_command":{"id":"test","slot":"from","uid":"item","rev":"revision","expires":100,"next_ms":86401000}}"#
     let repeatReply = try? JSONDecoder().decode(Reply.self, from: Data(repeatJSON.utf8))
-    let sampleStore = EKEventStore()
-    let sample = EKReminder(eventStore: sampleStore)
-    sample.dueDateComponents = DueUpdate.parse("2028-02-29T13:00:00Z", timeZone: hk)?.components
-    sample.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .daily, interval: 1, end: nil)]
-    sample.alarms = [EKAlarm(relativeOffset: -60)]
+    func sample(_ stamp: String, frequency: EKRecurrenceFrequency = .daily, completed: Bool = false) -> DailySchedule? {
+        DailySchedule(completed: completed, rules: [EKRecurrenceRule(recurrenceWith: frequency, interval: 1, end: nil)],
+                      components: DueUpdate.parse(stamp, timeZone: hk)?.components, alarms: [EKAlarm(relativeOffset: -60)])
+    }
     guard repeatReply?.repeat_command?.request.uid == "item", repeatReply?.repeat_command?.next_ms == 86_401_000,
           repeatReply?.command == nil, moveReply?.repeat_command == nil,
-          DailySchedule(sample).map({ $0.next.timeIntervalSince($0.due) == 86_400 && $0.alarm == .relative(-60) }) == true else { exit(1) }
-    // In-memory reminders only; these cases do not write to the event store.
+          sample("2028-02-29T13:00:00Z").map({ $0.next.timeIntervalSince($0.due) == 86_400 && $0.alarm == .relative(-60) }) == true else { exit(1) }
     // December 12 in Hong Kong.
     guard let asOf = ISO8601DateFormatter().date(from: "2026-12-11T16:15:00Z") else { exit(1) }
     for (stamp, allowed) in [("2026-12-11T13:00:00Z", false), ("2026-12-12T13:00:00Z", true),
                              ("2026-12-13T13:00:00Z", true), ("2027-12-12T13:00:00Z", true)] {
-        sample.dueDateComponents = DueUpdate.parse(stamp, timeZone: hk)?.components
-        guard DailySchedule(sample)?.canComplete(at: asOf) == allowed else { exit(1) }
+        guard sample(stamp)?.canComplete(at: asOf) == allowed else { exit(1) }
     }
-    sample.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, end: nil)]
-    guard DailySchedule(sample) == nil else { exit(1) }
+    guard sample("2027-12-12T13:00:00Z", frequency: .weekly) == nil,
+          sample("2027-12-12T13:00:00Z", completed: true) == nil else { exit(1) }
     print("PASS: offline encryption, webhook, date, alarm, move, history, active paging, reopen and daily recurrence validation"); exit(0)
 }
 private let pilot = Pilot()

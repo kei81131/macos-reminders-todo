@@ -24,7 +24,7 @@ from homeassistant.helpers.event import async_track_time_interval
 
 from .protocol import (ACTIVE_PAGE_SIZE, ACTIVE_PAGE_TTL, COMMAND_MS, FRESH_MS, HISTORY_DAYS_MS, HISTORY_TTL, MAX_BOX, MAX_ITEMS, PAIR,
                        REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, occurrence_uid, repeat_completion_matches,
-                       seal, unseal, valid_ack, valid_id,
+                       parse_due, route_token, route_window, seal, unseal, valid_ack, valid_id,
                        validate_active_page, validate_catalog, validate_header, validate_history, validate_lists)
 
 DOMAIN = "mac_reminders_bridge"
@@ -33,6 +33,7 @@ EVENT = "mac_reminders_bridge_test"
 PLATFORMS = [Platform.TODO]
 MAX_ALARMS = 250
 MOVE_SERVICE = "move_reminder"
+ROUTE_SERVICE = "route_repeat"
 EDITOR_PANEL = "icloud-reminders"
 OPT_SHOW_EDITOR = "show_editor"
 OPT_SHOW_NATIVE_HISTORY = "show_native_history"
@@ -70,6 +71,7 @@ class Bridge:
         self.edit_v1 = False
         self.move_v1 = False
         self.move_rename_v1 = False
+        self.route_repeat_v1 = False
         self.active_paging_v1 = False
         self.active_scan = None
         self.history_scope = None  # (Mac session, authorized selection policy)
@@ -240,10 +242,30 @@ class Bridge:
             raise ServiceValidationError("The destination list is already at the bridge's 100-item limit.")
         await self._write(source, matches[0], destination=destination, new_title=new_title)
 
+    async def route_repeat(self, source, destination, identifier, token, title):
+        """Only dispatch the combined operation. Never fall back to move or complete."""
+        if not self._write_allowed("route_repeat", source, destination):
+            raise ServiceValidationError("Routing requires the updated Mac, two authorized lists and source all_todos.")
+        if not valid_id(identifier) or not valid_id(token):
+            raise ServiceValidationError("Use the exact daily occurrence ID and repeat_route_token from all_todos.")
+        matches = [r for r in self.lists[source].values() if occurrence_uid(r) == identifier]
+        if len(matches) != 1 or route_token(matches[0]) != token or not route_window(matches[0].get("alarm"), now_ms()):
+            raise ServiceValidationError("Daily occurrence changed, unsupported or outside the upcoming alarm window.")
+        item = matches[0]
+        if (not isinstance(title, str) or not title.strip() or len(title) > 180 or not item["title"].startswith(title)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in title)):
+            raise ServiceValidationError("Only the original title or a non-empty prefix without the routing suffix is allowed.")
+        await self._write(source, item["uid"], destination=destination, displayed_uid=identifier, new_title=title)
+
     def _move_rename_allowed(self, source):
         return self.move_rename_v1 and self.edit_v1 and source in self.editable
 
     def _write_allowed(self, operation, slot, destination, *, from_native=False):
+        if operation == "route_repeat":
+            return (self.route_repeat_v1 and self.active_paging_v1 and self.edit_v1
+                    and slot in self.attribute_lists and destination in self.editable
+                    and self._write_allowed("complete_repeat", slot, None)
+                    and self._write_allowed("move", slot, destination))
         if operation == "move":
             return (self.move_v1 and slot != destination and slot in self.movable and destination in self.movable
                     and slot in self.selection and destination in self.selection
@@ -273,9 +295,22 @@ class Bridge:
         operation = ("reopen" if reopen_rev is not None else "move" if destination is not None
                      else "edit" if changes is not None else "complete")
         if displayed_uid is not None:
-            operation = "complete_repeat"
+            operation = "route_repeat" if destination is not None else "complete_repeat"
+        # TT1 and Repeat can enter the same minute together. Wait only for the other
+        # live operation, never replay it or carry this request across a failed sync.
+        previous = self.pending
+        if previous and {previous["operation"], operation} == {"move", "route_repeat"}:
+            before = self.lists.get(slot, {}).get(uid)
+            scope = (self.sid, self.policy)
+            try:
+                await asyncio.wait_for(previous["settled"].wait(), timeout=COMMAND_MS / 1000 + 3)
+            except TimeoutError as err:
+                raise HomeAssistantError("Other reminder operation not confirmed. Nothing queued.") from err
+            if (not previous["confirmed"] or scope != (self.sid, self.policy) or before is None
+                or before != self.lists.get(slot, {}).get(uid)):
+                raise HomeAssistantError("Previous operation unconfirmed or reminder changed. Nothing queued.")
         allowed = self._write_allowed(operation, slot, destination, from_native=from_native)
-        if new_title is not None:
+        if new_title is not None and operation != "route_repeat":
             allowed = allowed and operation == "move" and self._move_rename_allowed(slot)
         self.refresh_availability()
         if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
@@ -289,7 +324,9 @@ class Bridge:
                 raise HomeAssistantError("Cannot reopen this reminder: stale history or recurring reminder. Check Apple Reminders.")
         else:
             item = self.lists.get(slot, {}).get(uid)
-            if operation == "complete_repeat":
+            if operation in ("complete_repeat", "route_repeat"):
+                if operation == "route_repeat" and (not item or not route_window(item.get("alarm"), now_ms())):
+                    raise HomeAssistantError("Alarm no longer upcoming. Nothing queued.")
                 if item is None or "repeat_next_ms" not in item or occurrence_uid(item) != displayed_uid:
                     raise HomeAssistantError("Only supported daily occurrences can be completed. Refresh HA or use Apple Reminders.")
             elif item is None or item["recurring"] or (operation != "complete" and item["done"]):
@@ -300,8 +337,10 @@ class Bridge:
             raise HomeAssistantError("Another reminder change is in progress. Please wait.")
         future = asyncio.get_running_loop().create_future()
         cmd = {"id": uuid.uuid4().hex, "slot": slot, "uid": uid, "rev": item["rev"], "expires": now_ms() + COMMAND_MS}
-        if operation == "complete_repeat":
+        if operation in ("complete_repeat", "route_repeat"):
             cmd["next_ms"] = item["repeat_next_ms"]
+            if operation == "route_repeat":
+                cmd.update(destination=destination, new_title=new_title, alarm_ms=item["alarm"])
         elif operation == "edit":
             cmd["changes"] = changes
         elif operation == "move":
@@ -311,15 +350,20 @@ class Bridge:
         elif operation == "reopen":
             cmd["completed_ms"] = item["completed_ms"]
         pending = self.pending = {"command": cmd, "operation": operation, "future": future, "sent": False,
+                                  "settled": asyncio.Event(), "confirmed": False,
                                   "sid": self.sid, "policy": self.policy, "before": item, "from_native": from_native}
         try:
             if not await asyncio.wait_for(future, timeout=COMMAND_MS / 1_000 + 3):
+                if operation == "route_repeat":
+                    raise HomeAssistantError("Repeat not confirmed. Check both lists and the next occurrence; do not retry automatically.")
                 raise HomeAssistantError(f"Mac did not confirm the {operation} (item changed, unsupported alarm, or save failed). Check Apple Reminders before retrying.")
+            pending["confirmed"] = True
         except TimeoutError as err:
             raise HomeAssistantError("Mac did not confirm in time. Check Apple Reminders before retrying.") from err
         finally:
             if self.pending is pending:
                 self.pending = None
+            pending["settled"].set()
 
     def _pair(self, box, now):
         if self.pairing is None or not self.pair_valid(self.pairing[0]):
@@ -340,7 +384,8 @@ class Bridge:
         if "ack" in data and data["ack"] is not None and not last:
             raise ValueError("ack before final active page")
         clock = time.monotonic()
-        scope = (data["sid"], self.policy, catalog, data.get("edit_v1"), data.get("move_v1"), data.get("move_rename_v1"))
+        scope = (data["sid"], self.policy, catalog, data.get("edit_v1"), data.get("move_v1"),
+                 data.get("move_rename_v1"), data.get("route_repeat_v1"))
         stage = self.active_scan
         if not offset:
             if stage and data["ts"] <= stage["ts"]:
@@ -383,6 +428,8 @@ class Bridge:
                 raise ValueError("history mode")
             if "move_rename_v1" in data and type(data["move_rename_v1"]) is not bool:
                 raise ValueError("move and rename capability")
+            if "route_repeat_v1" in data and type(data["route_repeat_v1"]) is not bool:
+                raise ValueError("repeat routing capability")
             if data.get("ack") is not None and not valid_ack(data["ack"]):
                 raise ValueError("ack")
             selected = {k: name for k, name in self.selection.items() if k in catalog}
@@ -415,6 +462,9 @@ class Bridge:
             return response(b"", 408)
         except (InvalidTag, ValueError, TypeError, OverflowError, RecursionError):
             return response(b"", 400)
+        had_route = self.route_repeat_v1
+        self.route_repeat_v1 = (items is not None and data.get("route_repeat_v1") is True
+                                and data.get("history_v1") is True and data.get("active_paging_v1") is True)
         had_edit, had_move, had_move_rename = self.edit_v1, self.move_v1, self.move_rename_v1
         if (data.get("move_rename_v1") is not True or data.get("move_v1") is not True
             or data.get("edit_v1") is not True or self.sid != data["sid"]):
@@ -449,6 +499,7 @@ class Bridge:
         self.last, self.sid, self.catalog = ts, data["sid"], catalog
         self.received = time.monotonic() - max(0, now - ts) / 1000
         self.online = True
+        route_repeat_command = None
         command = edit_command = move_command = move_rename_command = reopen_command = repeat_command = None
         changed = False
         if items is not None:
@@ -474,7 +525,7 @@ class Bridge:
         if history_changed:
             self.history_revision += 1
         if (changed or history_changed or had_edit != self.edit_v1 or had_move != self.move_v1
-            or had_move_rename != self.move_rename_v1):
+            or had_move_rename != self.move_rename_v1 or had_route != self.route_repeat_v1):
             async_dispatcher_send(hass, SIGNAL)
         if pending := self.pending:
             cmd, future = pending["command"], pending["future"]
@@ -491,7 +542,18 @@ class Bridge:
                     or (pending["sent"] and pending["history_scope"] != self.history_scope)):
                     future.set_result(False)
                 elif items is not None and pending["sent"] and ack and ack["id"] == cmd["id"]:
-                    if operation == "move":
+                    if operation == "route_repeat":
+                        copied, proof = ack.get("copied_uid"), ack.get("completed_uid")
+                        target = self.lists[destination].get(copied)
+                        due_ms = int(parse_due(pending["before"]["due"]).timestamp()) * 1000
+                        expected_alarm = cmd["next_ms"] + (cmd["alarm_ms"] - due_ms)
+                        confirmed = (now < cmd["expires"] + 3_000 and valid_id(copied)
+                                     and copied != cmd["uid"] and copied not in pending["target_uids"]
+                                     and proof not in self.lists[slot]
+                                     and edit_matches(target, {"title": cmd["new_title"]}, pending["before"])
+                                     and repeat_completion_matches(current, pending["before"], proof)
+                                     and current.get("alarm") == expected_alarm)
+                    elif operation == "move":
                         moved_uid = ack.get("moved_uid")
                         target_item = self.lists[destination].get(moved_uid)
                         changes = {"title": cmd["new_title"]} if rename else {}
@@ -513,10 +575,12 @@ class Bridge:
                 elif (items is not None and not pending["sent"]
                       and (data.get("history_capable_v1") is not True or self.history_scope is not None)):
                     candidate = self._reopen_candidate(slot, cmd["uid"]) if operation == "reopen" else current
-                    repeat_changed = operation == "complete_repeat" and (
-                        not candidate or candidate.get("repeat_next_ms") != cmd["next_ms"])
+                    is_repeat = operation in ("complete_repeat", "route_repeat")
+                    repeat_changed = is_repeat and (not candidate or candidate.get("repeat_next_ms") != cmd["next_ms"])
+                    if operation == "route_repeat" and (candidate != pending["before"] or not route_window(cmd["alarm_ms"], now)):
+                        repeat_changed = True
                     if (now >= cmd["expires"] or not candidate or repeat_changed
-                        or (operation != "complete_repeat" and candidate["recurring"])
+                        or (not is_repeat and candidate["recurring"])
                         or candidate["rev"] != cmd["rev"]
                         or (operation in ("move", "edit") and candidate["done"])
                         or (operation == "move" and self._at_legacy_capacity(destination))):
@@ -524,9 +588,11 @@ class Bridge:
                     else:
                         pending["sent"] = True
                         pending["history_scope"] = self.history_scope
-                        if operation == "move":
+                        if operation in ("move", "route_repeat"):
                             pending["target_uids"] = set(self.lists[destination])
-                            if rename:
+                            if operation == "route_repeat":
+                                route_repeat_command = cmd
+                            elif rename:
                                 # A legacy Mac ignores this key; it can never perform a move-only fallback.
                                 move_rename_command = cmd
                             else:
@@ -544,6 +610,8 @@ class Bridge:
                  "history_v1": True, "active_paging_v1": True, "command": command, "edit_command": edit_command,
                  "move_command": move_command, "move_rename_command": move_rename_command,
                  "reopen_command": reopen_command, "repeat_command": repeat_command}
+        if route_repeat_command is not None:
+            reply["route_repeat_command"] = route_repeat_command
         if paged:
             reply["active_page_accepted"] = True
         return response(seal(self.key, RESPONSE, reply))
@@ -587,14 +655,15 @@ async def _ws_reopen(hass, connection, msg):
 
 
 async def async_setup(hass, _config):
-    """Register the editor module and move action, but do not show a panel yet."""
+    """Register the editor module and list actions, but do not show a panel yet."""
     websocket_api.async_register_command(hass, _ws_history)
     websocket_api.async_register_command(hass, _ws_reopen)
     # Serve only the editor module, never the integration directory or user data.
     await hass.http.async_register_static_paths([
         StaticPathConfig(EDITOR_URL, str(Path(__file__).with_name("editor.js")), cache_headers=False),
     ])
-    async def move_reminder(call):
+
+    def resolve_lists(call):
         registry = er.async_get(hass)
         source = registry.async_get(call.data["source"])
         target = registry.async_get(call.data["destination"])
@@ -609,9 +678,24 @@ async def async_setup(hass, _config):
         bridge = getattr(entry, "runtime_data", None)
         if not isinstance(bridge, Bridge):
             raise ServiceValidationError("Mac Reminders Bridge is not loaded.")
-        rename = {"new_title": call.data["new_title"]} if "new_title" in call.data else {}
-        await bridge.move(source.unique_id, target.unique_id, call.data["item"], **rename)
+        return bridge, source.unique_id, target.unique_id
 
+    async def route_repeat(call):
+        bridge, source, target = resolve_lists(call)
+        await bridge.route_repeat(source, target, call.data["item"], call.data["repeat_route_token"], call.data["new_title"])
+
+    async def move_reminder(call):
+        bridge, source, target = resolve_lists(call)
+        rename = {"new_title": call.data["new_title"]} if "new_title" in call.data else {}
+        await bridge.move(source, target, call.data["item"], **rename)
+
+    async_register_admin_service(hass, DOMAIN, ROUTE_SERVICE, route_repeat, probatio.Schema({
+        probatio.Required("source"): cv.strict_entity_id,
+        probatio.Required("destination"): cv.strict_entity_id,
+        probatio.Required("item"): probatio.All(str, probatio.Length(min=64, max=64)),
+        probatio.Required("repeat_route_token"): probatio.All(str, probatio.Length(min=64, max=64)),
+        probatio.Required("new_title"): probatio.All(str, probatio.Length(min=1, max=180)),
+    }))
     async_register_admin_service(hass, DOMAIN, MOVE_SERVICE, move_reminder, probatio.Schema({
         probatio.Required("source"): cv.strict_entity_id,
         probatio.Required("destination"): cv.strict_entity_id,

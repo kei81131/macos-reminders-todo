@@ -7,7 +7,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import SIGNAL
-from .protocol import editable_due, occurrence_uid, parse_due, same_due
+from .protocol import editable_due, occurrence_uid, parse_due, route_token, same_due
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -71,7 +71,10 @@ class PilotTodo(TodoListEntity):
             todos.append(TodoItem(uid=uid, summary=row["title"], due=parse_due(row.get("due")),
                                   status=TodoItemStatus.COMPLETED if row["done"] else TodoItemStatus.NEEDS_ACTION))
             if expose and not row["done"]:
-                attributes["all_todos"].append(_active_attributes(row, uid))
+                public = _active_attributes(row, uid)
+                if self.bridge.route_repeat_v1 and (token := route_token(row)):
+                    public["repeat_route_token"] = token
+                attributes["all_todos"].append(public)
         self._attr_extra_state_attributes = attributes
         self._attr_todo_items = todos
         if self._attr_available and self.slot in self.bridge.selection and self.bridge.show_native_history:
