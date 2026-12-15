@@ -64,7 +64,7 @@ class StubConfigFlow:
 
 module("voluptuous", Schema=lambda s: s, Required=lambda key, default=None: (key, repr(default)),
        Optional=lambda key, description: (key, repr(description["suggested_value"])))
-module("probatio", Schema=lambda s: s, Required=lambda s: s, All=lambda *a: a, Length=lambda **a: a)
+module("probatio", Schema=lambda s: s, Required=lambda s: s, Optional=lambda s: s, All=lambda *a: a, Length=lambda **a: a)
 module("aiohttp", web=SimpleNamespace(Response=Response))
 module("homeassistant", config_entries=SimpleNamespace(ConfigFlow=StubConfigFlow, OptionsFlow=object))
 def require_admin(fn):
@@ -665,6 +665,120 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HAError):
                     await task
 
+    async def prepare_move_rename(self):
+        await self.prepare_move()
+        self.entry.options["edit"] = [FIRST]
+        caps = {"move_v1": True, "edit_v1": True, "move_rename_v1": True}
+        self.assertEqual((await self.sync(**caps))[0], 200)
+        return caps
+
+    async def queue_move_rename(self):
+        task = asyncio.create_task(self.bridge.move(FIRST, SECOND, UID, new_title="Renamed \u8cb7\u725b\u5976"))
+        await asyncio.sleep(0)
+        return task
+
+    async def test_move_rename_uses_one_distinct_command_and_checks_full_results(self):
+        caps = await self.prepare_move_rename()
+        self.assertTrue(PilotTodo(self.bridge, FIRST, "First")._attr_extra_state_attributes["mac_reminders_move_rename"])
+        self.assertNotIn("mac_reminders_move_rename", PilotTodo(self.bridge, SECOND, "Second")._attr_extra_state_attributes)
+        task = await self.queue_move_rename()
+        _, reply = await self.sync(**caps)
+        cmd = reply["move_rename_command"]
+        self.assertEqual({k: cmd[k] for k in ("uid", "destination", "new_title")},
+                         {"uid": UID, "destination": SECOND, "new_title": "Renamed \u8cb7\u725b\u5976"})
+        self.assertNotIn("changes", cmd)
+        for key in ("command", "move_command", "edit_command", "reopen_command", "repeat_command"):
+            self.assertIsNone(reply[key])
+        moved_uid = "e" * 64
+        ack = {"id": cmd["id"], "saved": True, "moved_uid": moved_uid}
+        _, partial = await self.sync(lists=None, ack=ack, **caps)
+        self.assertIsNone(partial["move_rename_command"])
+        self.assertFalse(task.done())
+        row = {**self.item, "uid": moved_uid, "rev": "0" * 64, "title": cmd["new_title"], "due": "2028-02-29T12:30:00Z"}
+        status, confirmed = await self.sync(lists={FIRST: [], SECOND: [row]}, ack=ack, **caps)
+        self.assertEqual(status, 200)
+        self.assertIsNone(confirmed["move_rename_command"])
+        await task
+        self.assertEqual(self.bridge.lists[SECOND][moved_uid], row)
+
+    async def test_move_rename_does_not_confirm_move_only_or_other_field_changes(self):
+        for case in ("old-title", "alarm", "due", "source-still-present", "no-target"):
+            with self.subTest(case=case):
+                caps = await self.prepare_move_rename()
+                task = await self.queue_move_rename()
+                _, reply = await self.sync(**caps)
+                cmd = reply["move_rename_command"]
+                moved_uid = "e" * 64
+                row = {**self.item, "uid": moved_uid, "title": cmd["new_title"]}
+                if case == "old-title":
+                    row["title"] = self.item["title"]
+                elif case == "alarm":
+                    row["alarm"] = None
+                elif case == "due":
+                    row["due"] = "2028-03-01"
+                await self.sync(lists={FIRST: [self.item] if case == "source-still-present" else [],
+                                       SECOND: [] if case == "no-target" else [row]},
+                                ack={"id": cmd["id"], "saved": True, "moved_uid": moved_uid}, **caps)
+                with self.assertRaisesRegex(HAError, "did not confirm"):
+                    await task
+                self.assertIsNone(self.bridge.pending)
+
+    async def test_move_rename_checks_capability_and_edit_permission_at_delivery(self):
+        for case in ("old-mac", "edit-capability", "edit-revoked", "new-session"):
+            with self.subTest(case=case):
+                caps = await self.prepare_move_rename()
+                task = await self.queue_move_rename()
+                if case == "old-mac":
+                    caps.pop("move_rename_v1")
+                elif case == "edit-capability":
+                    caps["edit_v1"] = False
+                elif case == "edit-revoked":
+                    self.entry.options["edit"] = []
+                else:
+                    caps["sid"] = "f" * 32
+                _, reply = await self.sync(**caps)
+                for key in ("command", "move_command", "edit_command", "move_rename_command"):
+                    self.assertIsNone(reply[key])
+                with self.assertRaises(HAError):
+                    await task
+
+    async def test_move_rename_requires_full_capability_snapshot_and_non_empty_uid_target(self):
+        await self.prepare_move()
+        self.entry.options["edit"] = [FIRST]
+        await self.sync(move_v1=True, edit_v1=True, move_rename_v1=True, lists=None)
+        self.assertFalse(self.bridge.move_rename_v1)
+        with self.assertRaisesRegex(HAError, "updated Mac"):
+            await self.bridge.move(FIRST, SECOND, UID, new_title="Renamed")
+        caps = await self.prepare_move_rename()
+        for title in ("", " ", "x" * 181, "A\nB", "A\x7fB"):
+            with self.assertRaisesRegex(HAError, "single-line title"):
+                await self.bridge.move(FIRST, SECOND, UID, new_title=title)
+        with self.assertRaisesRegex(HAError, "exact reminder UID"):
+            await self.bridge.move(FIRST, SECOND, self.item["title"], new_title="Renamed")
+        missing_uid = "e" * 64
+        await self.sync(lists={FIRST: [{**self.item, "title": missing_uid}], SECOND: []}, **caps)
+        with self.assertRaisesRegex(HAError, "No unique reminder"):
+            await self.bridge.move(FIRST, SECOND, missing_uid, new_title="Renamed")
+        self.entry.options["edit"] = []
+        with self.assertRaisesRegex(HAError, "editing for the source"):
+            await self.bridge.move(FIRST, SECOND, UID, new_title="Renamed")
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_move_rename_paged_capability_requires_same_flags_for_each_page(self):
+        await self.prepare_move()
+        self.entry.options["edit"] = [FIRST]
+        start = {"move_v1": True, "edit_v1": True, "move_rename_v1": True}
+        rows = self.active_rows(51)
+        status, _ = await self.active_page(rows[:50], **start)
+        self.assertEqual(status, 200)
+        self.assertFalse(self.bridge.move_rename_v1)
+        status, _ = await self.active_page(rows[50:], offset=50, last=True, **{**start, "move_rename_v1": False})
+        self.assertEqual(status, 400)
+        self.assertFalse(self.bridge.move_rename_v1)
+        status, _ = await self.active_page(rows[50:], offset=50, last=True, **start)
+        self.assertEqual(status, 200)
+        self.assertTrue(self.bridge.move_rename_v1)
+
     async def test_move_action_only_resolves_enabled_lists_from_same_integration(self):
         await self.prepare_move()
         entities = {name: SimpleNamespace(platform=app.DOMAIN, domain="todo", config_entry_id="bridge",
@@ -698,6 +812,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.bridge, "move") as move:
                 await action(call)
                 move.assert_awaited_once_with(FIRST, SECOND, UID)
+                move.reset_mock()
+                call.data["new_title"] = "Renamed"
+                await action(call)
+                move.assert_awaited_once_with(FIRST, SECOND, UID, new_title="Renamed")
 
     async def test_sidebar_option_is_off_and_can_be_set_without_an_online_mac(self):
         self.setup_ready()  # offline; list settings and policy already exist

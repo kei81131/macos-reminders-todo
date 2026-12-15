@@ -69,6 +69,7 @@ class Bridge:
         self.online = False
         self.edit_v1 = False
         self.move_v1 = False
+        self.move_rename_v1 = False
         self.active_paging_v1 = False
         self.active_scan = None
         self.history_scope = None  # (Mac session, authorized selection policy)
@@ -211,20 +212,36 @@ class Bridge:
     async def edit(self, slot, uid, changes):
         await self._write(slot, uid, changes)
 
-    async def move(self, source, destination, identifier):
+    async def move(self, source, destination, identifier, *, new_title=None):
         if source == destination:
             raise ServiceValidationError("Choose two different reminder lists.")
         if not self.move_v1:
             raise ServiceValidationError("Move requires the updated Mac bridge and a fresh full sync.")
         if not self._write_allowed("move", source, destination):
             raise ServiceValidationError("Enable move permission for both synced lists in the integration settings.")
-        matches = [row["uid"] for row in self.lists.get(source, {}).values()
-                   if identifier in (row["uid"], row["title"])]
+        if new_title is not None:
+            if not self.move_rename_v1:
+                raise ServiceValidationError("Move and rename requires an updated Mac bridge and a fresh full sync. Nothing moved.")
+            if not self._move_rename_allowed(source):
+                raise ServiceValidationError("Enable editing for the source list to move and rename a reminder.")
+            if not valid_id(identifier):
+                raise ServiceValidationError("Move and rename requires the exact reminder UID, not the title.")
+            if (not isinstance(new_title, str) or not 1 <= len(new_title) <= 180 or not new_title.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in new_title)):
+                raise ServiceValidationError("Use a non-empty single-line title (up to 180 characters, no control characters).")
+            # The combined action never resolves a missing UID by title.
+            matches = [identifier] if identifier in self.lists.get(source, {}) else []
+        else:
+            matches = [row["uid"] for row in self.lists.get(source, {}).values()
+                       if identifier in (row["uid"], row["title"])]
         if len(matches) != 1:
             raise ServiceValidationError("No unique reminder matches. Use the exact title or the UID from todo.get_items.")
         if self._at_legacy_capacity(destination):
             raise ServiceValidationError("The destination list is already at the bridge's 100-item limit.")
-        await self._write(source, matches[0], destination=destination)
+        await self._write(source, matches[0], destination=destination, new_title=new_title)
+
+    def _move_rename_allowed(self, source):
+        return self.move_rename_v1 and self.edit_v1 and source in self.editable
 
     def _write_allowed(self, operation, slot, destination, *, from_native=False):
         if operation == "move":
@@ -251,12 +268,15 @@ class Bridge:
             return None
         return next((row for row in self.history_view(slot)["items"] if row["uid"] == uid), None)
 
-    async def _write(self, slot, uid, changes=None, *, destination=None, reopen_rev=None, from_native=False, displayed_uid=None):
+    async def _write(self, slot, uid, changes=None, *, destination=None, reopen_rev=None, from_native=False,
+                     displayed_uid=None, new_title=None):
         operation = ("reopen" if reopen_rev is not None else "move" if destination is not None
                      else "edit" if changes is not None else "complete")
         if displayed_uid is not None:
             operation = "complete_repeat"
         allowed = self._write_allowed(operation, slot, destination, from_native=from_native)
+        if new_title is not None:
+            allowed = allowed and operation == "move" and self._move_rename_allowed(slot)
         self.refresh_availability()
         if (not self.online or self.items_at is None or time.monotonic() - self.items_at > 6
             or not allowed):
@@ -286,6 +306,8 @@ class Bridge:
             cmd["changes"] = changes
         elif operation == "move":
             cmd["destination"] = destination
+            if new_title is not None:
+                cmd["new_title"] = new_title
         elif operation == "reopen":
             cmd["completed_ms"] = item["completed_ms"]
         pending = self.pending = {"command": cmd, "operation": operation, "future": future, "sent": False,
@@ -318,7 +340,7 @@ class Bridge:
         if "ack" in data and data["ack"] is not None and not last:
             raise ValueError("ack before final active page")
         clock = time.monotonic()
-        scope = (data["sid"], self.policy, catalog, data.get("edit_v1"), data.get("move_v1"))
+        scope = (data["sid"], self.policy, catalog, data.get("edit_v1"), data.get("move_v1"), data.get("move_rename_v1"))
         stage = self.active_scan
         if not offset:
             if stage and data["ts"] <= stage["ts"]:
@@ -359,6 +381,8 @@ class Bridge:
             catalog = validate_catalog(data.get("catalog"))
             if "history_v1" in data and type(data["history_v1"]) is not bool:
                 raise ValueError("history mode")
+            if "move_rename_v1" in data and type(data["move_rename_v1"]) is not bool:
+                raise ValueError("move and rename capability")
             if data.get("ack") is not None and not valid_ack(data["ack"]):
                 raise ValueError("ack")
             selected = {k: name for k, name in self.selection.items() if k in catalog}
@@ -391,7 +415,10 @@ class Bridge:
             return response(b"", 408)
         except (InvalidTag, ValueError, TypeError, OverflowError, RecursionError):
             return response(b"", 400)
-        had_edit, had_move = self.edit_v1, self.move_v1
+        had_edit, had_move, had_move_rename = self.edit_v1, self.move_v1, self.move_rename_v1
+        if (data.get("move_rename_v1") is not True or data.get("move_v1") is not True
+            or data.get("edit_v1") is not True or self.sid != data["sid"]):
+            self.move_rename_v1 = False
         if data.get("edit_v1") is not True or self.sid != data["sid"]:
             self.edit_v1 = False
         if data.get("move_v1") is not True or self.sid != data["sid"]:
@@ -401,6 +428,7 @@ class Bridge:
         if items is not None:
             self.edit_v1 = data.get("edit_v1") is True
             self.move_v1 = data.get("move_v1") is True
+            self.move_rename_v1 = self.edit_v1 and self.move_v1 and data.get("move_rename_v1") is True
             self.active_paging_v1 = data.get("active_paging_v1") is True and data.get("history_v1") is True
         old_scope = self.history_scope
         scope = (data["sid"], self.policy)
@@ -421,7 +449,7 @@ class Bridge:
         self.last, self.sid, self.catalog = ts, data["sid"], catalog
         self.received = time.monotonic() - max(0, now - ts) / 1000
         self.online = True
-        command = edit_command = move_command = reopen_command = repeat_command = None
+        command = edit_command = move_command = move_rename_command = reopen_command = repeat_command = None
         changed = False
         if items is not None:
             latest = {slot: {row["uid"]: row for row in rows} for slot, rows in items.items()}
@@ -445,7 +473,8 @@ class Bridge:
                     "snapshot_json": "v1:" + json.dumps({"generated_ms": ts, "alarms": alarms}, separators=(",", ":"))})
         if history_changed:
             self.history_revision += 1
-        if changed or history_changed or had_edit != self.edit_v1 or had_move != self.move_v1:
+        if (changed or history_changed or had_edit != self.edit_v1 or had_move != self.move_v1
+            or had_move_rename != self.move_rename_v1):
             async_dispatcher_send(hass, SIGNAL)
         if pending := self.pending:
             cmd, future = pending["command"], pending["future"]
@@ -454,6 +483,9 @@ class Bridge:
             operation = pending["operation"]
             destination = cmd.get("destination")
             allowed = self._write_allowed(operation, slot, destination, from_native=pending["from_native"])
+            rename = operation == "move" and "new_title" in cmd
+            if rename:
+                allowed = allowed and self._move_rename_allowed(slot)
             if not future.done():
                 if (pending["sid"] != self.sid or pending["policy"] != self.policy or not allowed
                     or (pending["sent"] and pending["history_scope"] != self.history_scope)):
@@ -462,8 +494,9 @@ class Bridge:
                     if operation == "move":
                         moved_uid = ack.get("moved_uid")
                         target_item = self.lists[destination].get(moved_uid)
+                        changes = {"title": cmd["new_title"]} if rename else {}
                         confirmed = (current is None and moved_uid not in pending["target_uids"]
-                                     and edit_matches(target_item, {}, pending["before"]))
+                                     and edit_matches(target_item, changes, pending["before"]))
                     elif operation == "edit":
                         confirmed = edit_matches(current, cmd["changes"], pending["before"])
                     elif operation == "reopen":
@@ -493,7 +526,11 @@ class Bridge:
                         pending["history_scope"] = self.history_scope
                         if operation == "move":
                             pending["target_uids"] = set(self.lists[destination])
-                            move_command = cmd
+                            if rename:
+                                # A legacy Mac ignores this key; it can never perform a move-only fallback.
+                                move_rename_command = cmd
+                            else:
+                                move_command = cmd
                         elif operation == "edit":
                             # Old decoders ignore the new fields; never send them as completions.
                             edit_command = cmd
@@ -505,7 +542,8 @@ class Bridge:
                             command = cmd
         reply = {"rid": data["rid"], "paired": True, "selection": sorted(selected), "policy": self.policy,
                  "history_v1": True, "active_paging_v1": True, "command": command, "edit_command": edit_command,
-                 "move_command": move_command, "reopen_command": reopen_command, "repeat_command": repeat_command}
+                 "move_command": move_command, "move_rename_command": move_rename_command,
+                 "reopen_command": reopen_command, "repeat_command": repeat_command}
         if paged:
             reply["active_page_accepted"] = True
         return response(seal(self.key, RESPONSE, reply))
@@ -571,12 +609,14 @@ async def async_setup(hass, _config):
         bridge = getattr(entry, "runtime_data", None)
         if not isinstance(bridge, Bridge):
             raise ServiceValidationError("Mac Reminders Bridge is not loaded.")
-        await bridge.move(source.unique_id, target.unique_id, call.data["item"])
+        rename = {"new_title": call.data["new_title"]} if "new_title" in call.data else {}
+        await bridge.move(source.unique_id, target.unique_id, call.data["item"], **rename)
 
     async_register_admin_service(hass, DOMAIN, MOVE_SERVICE, move_reminder, probatio.Schema({
         probatio.Required("source"): cv.strict_entity_id,
         probatio.Required("destination"): cv.strict_entity_id,
         probatio.Required("item"): probatio.All(str, probatio.Length(min=1, max=180)),
+        probatio.Optional("new_title"): probatio.All(str, probatio.Length(min=1, max=180)),
     }))
     return True
 

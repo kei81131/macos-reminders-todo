@@ -96,7 +96,7 @@ private struct Snapshot: Encodable {
     let active_paging_v1: Bool?
     let active_page: ActivePage?
     let active_lists: [String: [Row]]?
-    let v = 2; let edit_v1 = true; let move_v1 = true; let history_capable_v1 = true
+    let v = 2; let edit_v1 = true; let move_v1 = true; let move_rename_v1 = true; let history_capable_v1 = true
     let history_v1: Bool?
     let ts: Int64; let rid: String; let sid: String
     let catalog: [String: String]; let policy: String?; let lists: [String: [Row]]?; let ack: Ack?
@@ -142,6 +142,19 @@ private struct MoveCommand: Decodable {
         destination = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .destination)
     }
 }
+private struct MoveRenameCommand: Decodable {
+    let move: MoveCommand
+    let new_title: String
+    enum CodingKeys: String, CodingKey { case new_title }
+    init(from decoder: Decoder) throws {
+        move = try MoveCommand(from: decoder)
+        new_title = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .new_title)
+    }
+    static func validTitle(_ title: String) -> Bool {
+        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && title.unicodeScalars.count <= 180
+            && title.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value != 127 }
+    }
+}
 private struct RepeatCommand: Decodable {
     let request: Command
     let next_ms: Int64
@@ -165,6 +178,7 @@ private struct Reply: Decodable {
     let active_page_accepted: Bool?
     let reopen_command: ReopenCommand?
     let repeat_command: RepeatCommand?
+    let move_rename_command: MoveRenameCommand?
     let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
     let history_v1: Bool?
     let command: Command?; let edit_command: EditCommand?; let move_command: MoveCommand?
@@ -516,7 +530,17 @@ private final class Pilot {
                 self.historyReady = !changed && newMode
                 if changed { self.historyDirty = true }
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
-                if let repeatCommand = reply.repeat_command {
+                if let rename = reply.move_rename_command {
+                    // Never fall through to move-only (or another write) for a combined command.
+                    if !changed, lists != nil, reply.command == nil, reply.edit_command == nil, reply.move_command == nil,
+                       reply.reopen_command == nil, reply.repeat_command == nil,
+                       self.selected.contains(rename.move.request.slot), self.selected.contains(rename.move.destination) {
+                        self.move(config, rename.move, newTitle: rename.new_title)
+                    } else {
+                        if changed { self.again = true }
+                        self.finish(config)
+                    }
+                } else if let repeatCommand = reply.repeat_command {
                     // Never fall through to the legacy completion path for a recurring command.
                     if !changed, newMode, lists != nil, reply.reopen_command == nil, reply.command == nil,
                        reply.edit_command == nil, reply.move_command == nil, self.selected.contains(repeatCommand.request.slot) {
@@ -642,7 +666,7 @@ private final class Pilot {
         }.resume()
     }
 
-    private func move(_ config: Pairing, _ operation: MoveCommand) {
+    private func move(_ config: Pairing, _ operation: MoveCommand, newTitle: String? = nil) {
         let command = operation.request
         func report(_ movedUID: String? = nil, _ message: String = "MOVE REJECTED: expired, stale, unsupported reminder, or invalid list.") {
             ack = Ack(id: command.id, saved: movedUID != nil, moved_uid: movedUID)
@@ -650,7 +674,7 @@ private final class Pilot {
             again = true; finish(config)
         }
         guard command.expires > ms(), command.expires <= ms() + 13_000,
-              command.slot != operation.destination,
+              command.slot != operation.destination, newTitle.map(MoveRenameCommand.validTitle) ?? true,
               EKEventStore.authorizationStatus(for: .reminder) == .authorized,
               let lists = calendars(), let source = lists[command.slot], let target = lists[operation.destination],
               source.allowsContentModifications, target.allowsContentModifications else { report(); return }
@@ -663,13 +687,16 @@ private final class Pilot {
                   let item = items.first(where: {
                       $0.calendar.calendarIdentifier == from.calendarIdentifier && hash($0.calendarItemIdentifier) == command.uid
                   }), self.row(item).rev == command.rev, let schedule = MoveSchedule(item) else { report(); return }
-            let title = item.title
-            // Save the existing reminder with a new calendar. Never create or delete an item here.
+            let title: String? = newTitle ?? item.title
+            let (start, notes, priority) = (item.startDateComponents, item.notes, item.priority)
+            // Update the existing reminder with one save. Never create or delete it here.
             item.calendar = to
+            if let newTitle = newTitle { item.title = newTitle }
             do { try self.store.save(item, commit: true) }
             catch { self.store.reset(); report(nil, "MOVE NOT CONFIRMED: EventKit save failed."); return }
             guard item.calendar.calendarIdentifier == to.calendarIdentifier,
-                  item.title == title, MoveSchedule(item) == schedule else {
+                  item.title == title, MoveSchedule(item) == schedule,
+                  newTitle == nil || (item.startDateComponents == start && item.notes == notes && item.priority == priority) else {
                 self.store.reset()
                 report(nil, "MOVE NOT CONFIRMED: EventKit saved but reminder fields differ."); return
             }
@@ -916,6 +943,14 @@ if args.count == 2 && args[1] == "--self-test" {
         .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
     guard moveReply?.move_command?.request.slot == "from", moveReply?.move_command?.destination == "to",
           moveReply?.command == nil, moveReply?.edit_command == nil, encodedAck?["moved_uid"] as? String == demo else { exit(1) }
+    let renameJSON = #"{"rid":"test","paired":true,"move_rename_command":{"id":"test","slot":"from","destination":"to","uid":"item","rev":"revision","expires":100,"new_title":"買牛奶"}}"#
+    let renameReply = try? JSONDecoder().decode(Reply.self, from: Data(renameJSON.utf8))
+    guard moveReply?.move_rename_command == nil, renameReply?.move_command == nil,
+          renameReply?.move_rename_command?.move.destination == "to", renameReply?.move_rename_command?.new_title == "買牛奶",
+          MoveRenameCommand.validTitle("買牛奶"), !MoveRenameCommand.validTitle("   "),
+          !MoveRenameCommand.validTitle("a\nb"), !MoveRenameCommand.validTitle(String(repeating: "a", count: 181)) else { exit(1) }
+    let missingTitle = renameJSON.replacingOccurrences(of: #","new_title":"買牛奶""#, with: "")
+    guard (try? JSONDecoder().decode(Reply.self, from: Data(missingTitle.utf8))) == nil else { exit(1) }
     let reopenJSON = #"{"rid":"test","paired":true,"history_v1":true,"reopen_command":{"id":"test","slot":"from","uid":"item","rev":"revision","expires":100,"completed_ms":55}}"#
     let reopenReply = try? JSONDecoder().decode(Reply.self, from: Data(reopenJSON.utf8))
     let completedAck = (try? JSONEncoder().encode(Ack(id: "test", saved: true, completed_uid: demo)))

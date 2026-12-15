@@ -59,6 +59,8 @@ class PilotTodo(TodoListEntity):
             "mac_reminders_complete": self.slot in self.bridge.writable,
             "mac_reminders_move": self.bridge.move_v1 and self.slot in self.bridge.movable,
         }
+        if self.slot in self.bridge.movable and self.bridge._move_rename_allowed(self.slot):
+            attributes["mac_reminders_move_rename"] = True
         expose = (self._attr_available and self.slot in self.bridge.selection
                   and self.slot in self.bridge.attribute_lists)
         if expose:
