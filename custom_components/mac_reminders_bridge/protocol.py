@@ -78,17 +78,24 @@ def same_due(a, b):
     return a == b
 
 
+def next_occurrence_ms(row):
+    """Extended rules are route-only. Never advertise them as manual daily completions."""
+    return row.get("repeat_next_ms", row.get("route_next_ms"))
+
+
 def occurrence_uid(row):
     """Bind HA clicks to the displayed occurrence, not Apple's reusable series UID."""
-    if "repeat_next_ms" not in row:
+    if next_occurrence_ms(row) is None:
         return row["uid"]
     due = parse_due(row["due"]).astimezone(UTC).isoformat()
+    if "route_next_ms" in row:
+        return sha256(f"route-occurrence:{row['uid']}:{due}".encode()).hexdigest()
     return sha256(f"daily-occurrence:{row['uid']}:{due}".encode()).hexdigest()
 
 
 def route_token(row):
     """Bind automation to this occurrence and revision, including edits to title/alarm."""
-    if "repeat_next_ms" not in row or row.get("alarm") is None:
+    if next_occurrence_ms(row) is None or row.get("alarm") is None:
         return None
     return sha256(f"route-v1:{occurrence_uid(row)}:{row['rev']}:{row['alarm']}".encode()).hexdigest()
 
@@ -99,10 +106,11 @@ def route_window(alarm, now):
 
 
 def repeat_completion_matches(row, before, completed_uid):
-    if (not row or row["done"] or "repeat_next_ms" not in row or row["rev"] == before["rev"]
+    if (not row or row["done"] or next_occurrence_ms(row) is None or row["rev"] == before["rev"]
+        or row.get("route_rule") != before.get("route_rule")
         or row["title"] != before["title"] or not valid_id(completed_uid) or completed_uid == before["uid"]):
         return False
-    return int(parse_due(row["due"]).timestamp()) * 1_000 == before["repeat_next_ms"]
+    return int(parse_due(row["due"]).timestamp()) * 1_000 == next_occurrence_ms(before)
 
 
 def edit_matches(row, changes, before):
@@ -164,12 +172,18 @@ def validate_lists(value, allowed, *, limit=MAX_ITEMS):
                 or type(recur) is not bool or (alarm is not None and (type(alarm) is not int or not 0 <= alarm < 253402300799000))):
                 raise ValueError("item fields")
             due = parse_due(item.get("due"))
-            if "repeat_next_ms" in item:
-                next_ms = item["repeat_next_ms"]
+            extended = "route_next_ms" in item
+            if extended != ("route_rule" in item):
+                raise ValueError("incomplete route metadata")
+            if extended or "repeat_next_ms" in item:
+                next_ms = next_occurrence_ms(item)
                 if (not recur or done or not isinstance(due, datetime) or due.microsecond
                     or type(next_ms) is not int or next_ms % 1_000 != 0
                     or not 0 <= int(due.timestamp()) * 1_000 < next_ms < 253402300799000):
-                    raise ValueError("daily recurrence")
+                    raise ValueError("recurrence")
+                if extended and ("repeat_next_ms" in item or not valid_id(item["route_rule"])
+                                 or alarm != int(due.timestamp()) * 1_000):
+                    raise ValueError("invalid route-only recurrence")
             ids.add(uid)
     return value
 

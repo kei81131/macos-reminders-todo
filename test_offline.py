@@ -1360,6 +1360,81 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HAError):
             await self.bridge.route_repeat(*self.route_args)
 
+    async def extended_setup(self, days=2):
+        self.item.pop("route_rule", None)
+        self.item.pop("route_next_ms", None)
+        await self.cleanup_setup()
+        due = datetime.fromisoformat(self.item['due'])
+        alarm = int(due.timestamp()) * 1000
+        self.item.pop('repeat_next_ms')
+        self.item.update(alarm=alarm, route_next_ms=alarm + days * 86_400_000, route_rule='a' * 64)
+        self.copy.update(alarm=alarm)
+        self.after = dict(self.item, due=(due + timedelta(days=days)).isoformat(), rev='4' * 64,
+                          alarm=self.item['route_next_ms'], route_next_ms=self.item['route_next_ms'] + 3 * 86_400_000)
+        self.assertEqual((await self.sync(**self.caps, lists=self.initial))[0], 200)
+        entity = PilotTodo(self.bridge, FIRST, 'Repeat')
+        public = entity._attr_extra_state_attributes['all_todos'][0]
+        self.assertNotIn('route_rule', public)
+        self.assertNotEqual(public['todo_id'], UID)
+        self.route_args = (FIRST, SECOND, public['todo_id'], public['repeat_route_token'], '交表')
+        return entity
+
+    async def test_extended_route_verified_cleanup_and_no_replay(self):
+        for days in (2, 3, 7, 31, 59, 181, 365, 1461):
+            with self.subTest(days=days):
+                await self.extended_setup(days)
+                task = await self.queue_cleanup()
+                reply = (await self.sync(**self.caps))[1]
+                cmd = reply['route_repeat_cleanup_command']
+                self.assertEqual(cmd['next_ms'], self.item['route_next_ms'])
+                self.assertIsNone(reply['repeat_command'])
+                proof = '9' * 64
+                ack = dict(id=cmd['id'], saved=True, completed_uid=proof, deleted_uid=proof, copied_uid=self.copy['uid'])
+                state = {FIRST: [self.after], SECOND: [self.copy]}
+                await self.sync(**self.caps, lists=state, ack=ack)
+                await task
+                with self.assertRaises(HAError): await self.bridge.route_repeat(*self.route_args, delete_completed=True)
+
+    async def test_extended_route_rejects_changed_rule_or_wrong_next(self):
+        for case in ('rule', 'wrong_day', 'downgrade'):
+            with self.subTest(case=case):
+                await self.extended_setup()
+                task = await self.queue_route()
+                cmd = (await self.sync(**self.caps))[1]['route_repeat_command']
+                ack = dict(id=cmd['id'], saved=True, completed_uid='9' * 64, copied_uid=self.copy['uid'])
+                if case == 'rule': self.after.update(route_rule='b' * 64)
+                if case == 'wrong_day':
+                    self.after['alarm'] += 86_400_000
+                    self.after['due'] = (datetime.fromisoformat(self.after['due']) + timedelta(days=1)).isoformat()
+                if case == 'downgrade':
+                    self.after['repeat_next_ms'] = self.after.pop('route_next_ms')
+                    self.after.pop('route_rule')
+                state = {FIRST: [self.after], SECOND: [self.copy]}
+                self.assertEqual((await self.sync(**self.caps, lists=state, ack=ack))[0], 200)
+                with self.assertRaisesRegex(HAError, 'Repeat not confirmed'): await task
+
+    async def test_extended_route_stays_separate_from_manual_completion(self):
+        entity = await self.extended_setup()
+        with self.assertRaisesRegex(HAError, 'daily'):
+            await entity.async_update_todo_item(replace(entity._attr_todo_items[0], status=Status.COMPLETED))
+        self.assertIsNone(self.bridge.pending)
+        self.caps.pop('route_repeat_v1')
+        await self.sync(**self.caps)
+        entity._refresh()
+        self.assertNotIn('repeat_route_token', entity._attr_extra_state_attributes['all_todos'][0])
+
+    async def test_extended_route_rejects_invalid_metadata(self):
+        await self.extended_setup()
+        for changes in (dict(route_rule=None), dict(route_rule='bad'), dict(route_next_ms=True),
+                        dict(route_next_ms=self.item['alarm']), dict(alarm=self.item['alarm']-1000),
+                        dict(repeat_next_ms=self.item['route_next_ms']), dict(recurring=False), dict(done=True),
+                        dict(due='2026-12-16'), dict(alarm=None)):
+            self.assertEqual((await self.sync(**self.caps, lists={FIRST: [dict(self.item, **changes)]}))[0], 400)
+        for key in ('route_rule','route_next_ms'):
+            bad = self.item.copy()
+            bad.pop(key)
+            self.assertEqual((await self.sync(**self.caps, lists={FIRST: [bad]}))[0], 400)
+
     async def test_daily_completion_uses_occurrence_uid_and_dedicated_verified_ack(self):
         self.item = self.daily_item()
         await self.start_history()

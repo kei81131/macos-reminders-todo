@@ -32,7 +32,7 @@ move_reminder:
         text:
 
 route_repeat:
-  name: Route this daily occurrence
+  name: Route this recurring occurrence
   description: Create one non-recurring copy with the same due time and alarm, verify it, then complete this occurrence only. Check both lists on any error; do not retry automatically.
   fields:
     source:
@@ -52,7 +52,7 @@ route_repeat:
             - domain: todo
               integration: mac_reminders_bridge
     item:
-      name: Daily occurrence UID from all_todos
+      name: Occurrence UID from all_todos
       required: true
       selector:
         text:

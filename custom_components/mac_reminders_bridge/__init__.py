@@ -23,7 +23,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
 from .protocol import (ACTIVE_PAGE_SIZE, ACTIVE_PAGE_TTL, COMMAND_MS, FRESH_MS, HISTORY_DAYS_MS, HISTORY_TTL, MAX_BOX, MAX_ITEMS, PAIR,
-                       REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, occurrence_uid, repeat_completion_matches,
+                       REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, next_occurrence_ms, occurrence_uid, repeat_completion_matches,
                        parse_due, route_token, route_window, seal, unseal, valid_ack, valid_id,
                        validate_active_page, validate_catalog, validate_header, validate_history, validate_lists)
 
@@ -256,10 +256,10 @@ class Bridge:
         if not self._write_allowed("route_repeat", source, destination):
             raise ServiceValidationError("Routing requires the updated Mac, two authorized lists and source all_todos.")
         if not valid_id(identifier) or not valid_id(token):
-            raise ServiceValidationError("Use the exact daily occurrence ID and repeat_route_token from all_todos.")
+            raise ServiceValidationError("Use the exact occurrence ID and repeat_route_token from all_todos.")
         matches = [r for r in self.lists[source].values() if occurrence_uid(r) == identifier]
         if len(matches) != 1 or route_token(matches[0]) != token or not route_window(matches[0].get("alarm"), now_ms()):
-            raise ServiceValidationError("Daily occurrence changed, unsupported or outside the upcoming alarm window.")
+            raise ServiceValidationError("Repeat occurrence changed, unsupported or outside the upcoming alarm window.")
         item = matches[0]
         if (not isinstance(title, str) or not title.strip() or len(title) > 180 or not item["title"].startswith(title)
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in title)):
@@ -339,7 +339,8 @@ class Bridge:
             if operation in ("complete_repeat", "route_repeat"):
                 if operation == "route_repeat" and (not item or not route_window(item.get("alarm"), now_ms())):
                     raise HomeAssistantError("Alarm no longer upcoming. Nothing queued.")
-                if item is None or "repeat_next_ms" not in item or occurrence_uid(item) != displayed_uid:
+                if (item is None or next_occurrence_ms(item) is None or occurrence_uid(item) != displayed_uid
+                    or (operation == "complete_repeat" and "repeat_next_ms" not in item)):
                     raise HomeAssistantError("Only supported daily occurrences can be completed. Refresh HA or use Apple Reminders.")
             elif item is None or item["recurring"] or (operation != "complete" and item["done"]):
                 raise HomeAssistantError(f"Cannot {operation} this reminder from HA. Use Apple Reminders.")
@@ -350,7 +351,7 @@ class Bridge:
         future = asyncio.get_running_loop().create_future()
         cmd = {"id": uuid.uuid4().hex, "slot": slot, "uid": uid, "rev": item["rev"], "expires": now_ms() + COMMAND_MS}
         if operation in ("complete_repeat", "route_repeat"):
-            cmd["next_ms"] = item["repeat_next_ms"]
+            cmd["next_ms"] = next_occurrence_ms(item)
             if operation == "route_repeat":
                 cmd.update(destination=destination, new_title=new_title, alarm_ms=item["alarm"])
                 if delete_completed:
@@ -608,7 +609,7 @@ class Bridge:
                       and (data.get("history_capable_v1") is not True or self.history_scope is not None)):
                     candidate = self._reopen_candidate(slot, cmd["uid"]) if operation == "reopen" else current
                     is_repeat = operation in ("complete_repeat", "route_repeat")
-                    repeat_changed = is_repeat and (not candidate or candidate.get("repeat_next_ms") != cmd["next_ms"])
+                    repeat_changed = is_repeat and (not candidate or next_occurrence_ms(candidate) != cmd["next_ms"])
                     if operation == "route_repeat" and (candidate != pending["before"] or not route_window(cmd["alarm_ms"], now)):
                         repeat_changed = True
                     if (now >= cmd["expires"] or not candidate or repeat_changed

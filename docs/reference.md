@@ -16,13 +16,15 @@
 - 原生編輯唔支援新增、刪除、改重複規則；原生「清除已完成」亦唔會刪除 iCloud 提醒。改期同勾完成要分開儲存，日期時間按 HA 瀏覽器時區顯示。
 - 寫回約 10 秒過期，Mac 離線時唔會留待下次啟動先寫。見到逾時或未確認，先核對 Apple 提醒事項，唔好即刻重試；已送出並成功儲存嘅修改唔會因之後撤銷授權而回退。
 
-## 每日重複分流（v0.9.0-beta.2）
+## 重複提醒分流（v0.9.0-beta.3）
 
-管理員動作 `mac_reminders_bridge.route_repeat` 要同時更新 HA 整合及 Mac Bridge。只升級唔會自動執行分流。只用一部 HA 寫入；舊 Mac 唔會收到普通完成或搬移指令作替代。
+管理員動作 `mac_reminders_bridge.route_repeat` 要同時更新 HA 整合及 Mac Bridge。如果已有 `auto` 流程，更新後符合新規則嘅項目亦會自動分流。**請先將 Repeat V4.2 嘅 `REPEAT_MODE` 設為 `preview` 並 Deploy**，毋須重新匯入 V4.2。只用一部 HA 寫入；舊 Mac 唔會收到普通完成或搬移指令作替代。
 
 - `source`、`destination`：同一個整合內兩張不同、已同步、可移動嘅清單。來源要開 `all_todos` 同允許完成；目的地要允許編輯。兩張清單喺 Mac 都要可寫。
 - `item`、`repeat_route_token`：同一筆 `all_todos` 嘅 `todo_id` 同 `repeat_route_token`。每次讀最新值，唔好用標題當 ID。`new_title` 只可保留原標題或移除字尾，唔可以清空。
-- 只支援上面「提前完成每日提醒」嘅每日一次規則，並且要有一個未響、非地點嘅絕對顯示鬧鐘。按鬧鐘而唔係到期日判斷：由而家至本分鐘開始加 11 分鐘之前（包括第 10 分鐘，已響嘅除外）。
+- 每日一次維持原有條件。新增每隔幾日、每週（可指定多日，例如一、三、五）、每隔幾週單一日子、每月指定一日、每隔幾個月（包括半年）、每年指定月日。以原排程時區計算，無該日嘅月份會跳過，例如 1 月 31 日每月重複，下一期係 3 月 31 日。只限無結束日期、單一規則、有到期日期及時間。普通勾完成仍只支援每日一次嘅重複提醒。
+- 所有分流都要有且只有一個未響、非地點嘅絕對顯示鬧鐘。新增規則要求鬧鐘等於到期時間。只有日期、有提早通知、每隔幾週指定多日、第幾個星期幾、複雜篩選或有結束條件都唔會取得新版分流代碼。唔會自動填時間或重寫規則。
+- 按鬧鐘而唔係到期日判斷：由而家至本分鐘開始加 11 分鐘之前（包括第 10 分鐘，已響嘅除外）。
 - Mac 先建立一項**非重複**副本，只帶標題、到期日期時間同鬧鐘；唔會將原項嘅備註、優先度、附件或重複規則複製去另一清單。重新讀取兩張清單，核對新 UID、欄位同原項版本，先完成原項今次嗰期，再核對完成紀錄及下一期。原標題連後綴同重複規則保留。成功代表 Mac 本機及 HA 已核對，唔係 iCloud 伺服器或 iPhone 已確認。
 - 一般分流要儲存兩次，**唔係原子操作**。副本可能已建立但原項仍未完成。任何錯誤都先檢查兩張清單、完成紀錄同下一期，唔好重試或自動刪除。目的地已有相同標題、到期日及鬧鐘嘅未完成項會拒絕分流。Mac 會喺 Bridge 私有資料夾 `repeat-claims-v1.json` 保存每期嘗試過嘅雜湊及過期時間（開始嘗試或到期時間取較後者，再加兩日；下次預留時清走過期記錄）。同一部 Mac 重啟或轉 HA 都唔會自動補寫；呢個保護唔涵蓋兩部不同嘅 Mac。
 
@@ -42,9 +44,9 @@ Mac 會先記低近期完成及現有未完成項目嘅識別碼，再分流。�
 
 ### Node-RED V4.2 單項驗收
 
-1. 先備份 HA 同匯出原有 flow，停用舊 Repeat V4／V4.1 寫入分頁，保留 TT1 V3。更新 HA 同正確嘅 Mac 版本（多 HA 用 Release 嘅 MultiHA 附件）。只用一部 HA 分流。確認來源 `todo.icloud_repeat` 有 `all_todos` 同 `mac_reminders_route_cleanup: true`。
-2. 匯入 [V4.2 JSON](../tools/node-red/icloud-reminders-node-red-repeat-v4.2.json)，四個 HA 節點揀同一部 HA。核對來源、`sensor.icloud_repeat_upcoming_reminders` 同後綴設定（「購物車」「出門口」「工作」，無後綴去 TT1）。分頁環境變數係字串，預設 `REPEAT_MODE=preview`、`REPEAT_DELETE_COMPLETED=false`。
-3. 保持 `preview`，將 `REPEAT_DELETE_COMPLETED` 改做 `true`，Deploy。用一項獨立、未完成嘅「分流測試工作」，設 5–8 分鐘後、每日一次、無結束日期、只設到時鬧鐘。唔好留兩項同名未完成測試，目的清單亦唔應有同時間同名副本。按 **Preview · no write**，確認 `cleanup_supported: true`、`delete_completed: true`、該項 `ready: true`，目的地係「工作」。手動預覽可能顯示其他私人標題，分享前請遮蓋。
+1. 先備份 HA 同匯出原有 flow。已有 V4.2 先改為 `preview` 並 Deploy。停用舊 Repeat V4／V4.1 寫入分頁，保留 TT1 V3。更新 HA 同正確嘅 Mac 版本（多 HA 用 Release 嘅 MultiHA 附件）。只用一部 HA 分流。確認來源 `todo.icloud_repeat` 有 `all_todos` 同 `mac_reminders_route_cleanup: true`。
+2. 已有 V4.2 毋須再匯入。新用戶匯入 [V4.2 JSON](../tools/node-red/icloud-reminders-node-red-repeat-v4.2.json)，四個 HA 節點揀同一部 HA。核對來源、`sensor.icloud_repeat_upcoming_reminders` 同後綴設定（「購物車」「出門口」「工作」，無後綴去 TT1）。分頁環境變數係字串，預設 `REPEAT_MODE=preview`、`REPEAT_DELETE_COMPLETED=false`。
+3. 保持 `preview`，將 `REPEAT_DELETE_COMPLETED` 改做 `true`，Deploy。用一項獨立、未完成嘅「分流測試工作」，設 5–8 分鐘後、每週重複（包括今日）、無結束日期、只設到時鬧鐘。唔好留兩項同名未完成測試，目的清單亦唔應有同時間同名副本。按 **Preview · no write**，確認 `cleanup_supported: true`、`delete_completed: true`、該項 `ready: true`，目的地係「工作」。手動預覽可能顯示其他私人標題，分享前請遮蓋。
 4. 確認要實際寫入先將 `REPEAT_MODE` 改做 `test`，Deploy 後只按一次 **TEST**。成功應見 `REPEAT_HA_CONFIRMED_DELETED`。喺 iPhone 顯示已完成，確認 Repeat 只少咗今次新紀錄，原系列下一期同鬧鐘保留，舊紀錄仍在，「工作」只有一個新嘅非重複「分流測試」。之後改返 `preview` 同 `false`。`auto_test` 會喺 sensor 或清單更新時，只對同名測試提交一次（每次 function 啟動計）；`auto` 會處理所有合資格項目，驗收前唔好開。
 5. `REPEAT_ROUTED_CLEANUP_UNCONFIRMED` 代表分流已核實，但刪除未核實；相同情況如果 Node-RED 無保留 HA 錯誤文字，可能只見 `REPEAT_UNCONFIRMED`。兩者都會暫停寫入。**唔好重試或重新部署去補做**，先核對 iPhone 兩張清單、完成紀錄、下一期同 Mac 日誌。
 
@@ -58,7 +60,7 @@ Mac 會先記低近期完成及現有未完成項目嘅識別碼，再分流。�
 | --- | --- |
 | `subject`、`todo_id` | 標題及同 `todo.get_items` 一致嘅 UID。標題可重複；移動或下一期後要重新讀取 UID。 |
 | `status`、`completed` | 固定為 `notStarted` 同布林值 `false`。 |
-| `repeat_route_token` | 新版 Bridge 有每日排程及絕對鬧鐘資料時附加，用嚟核對該期及版本；唔係寫入權限，亦唔保證目的清單可用。 |
+| `repeat_route_token` | 新版 HA 同 Bridge 收到支援嘅重複排程及絕對鬧鐘資料時附加，用嚟核對該期及版本；唔係寫入權限，亦唔保證目的清單可用。 |
 | `is_recurring` | 有冇重複規則；唔代表 HA 支援完成或移動該項。 |
 | `due` | 到期日期 `YYYY-MM-DD`、有時區嘅日期時間，或 `null`。 |
 | `reminder` | Mac 傳嚟最早嘅非地點絕對鬧鐘，以 UTC ISO 8601 表示。冇合資格鬧鐘就係 `null`，唔會用到期時間或午夜代替。 |

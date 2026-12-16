@@ -7,7 +7,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import SIGNAL
-from .protocol import editable_due, occurrence_uid, parse_due, route_token, same_due
+from .protocol import editable_due, next_occurrence_ms, occurrence_uid, parse_due, route_token, same_due
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -102,7 +102,7 @@ class PilotTodo(TodoListEntity):
         if current is not None and occurrence_uid(current) != item.uid:
             current = None
         if current is None:
-            current = next((row for row in rows.values() if "repeat_next_ms" in row
+            current = next((row for row in rows.values() if next_occurrence_ms(row) is not None
                             and occurrence_uid(row) == item.uid), None)
         if item.status not in (TodoItemStatus.NEEDS_ACTION, TodoItemStatus.COMPLETED) or item.description is not None:
             raise ServiceValidationError("Unsupported reminder change. Use Apple Reminders.")

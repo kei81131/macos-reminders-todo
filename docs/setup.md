@@ -16,7 +16,7 @@
 
 先睇 [目標版本嘅 Release 說明](https://github.com/kei81131/macos-reminders-todo/releases)，確認要唔要更新 Mac。從未支援 30 日紀錄或每日重複提前完成嘅版本升級，要按需要更新兩邊。已安裝並驗收 `c434334` 嘅 Mac，升級到 `v0.6.4` 時只需更新 HA，Mac 程式碼相同。
 
-1. **備份 HA。** 如需更新 Mac，先下載目標 Release 嘅 ZIP，解壓後喺該資料夾執行 `/bin/bash Install-Bridge.sh --self-test`。冇見到 `PASS` 就停低，唔好升級 Mac。
+1. **備份 HA。** 如已用 Repeat 自動分流，先將 `REPEAT_MODE` 改為 `preview` 並 Deploy，避免升級後即時處理新增支援嘅提醒。 如需更新 Mac，先下載目標 Release 嘅 ZIP，解壓後喺該資料夾執行 `/bin/bash Install-Bridge.sh --self-test`。冇見到 `PASS` 就停低，唔好升級 Mac。
 2. **更新 HA 整合，再重啟 HA Core。** HACS 如未見更新提示，可用 **Redownload** 揀目標版本；手動安裝就用新版 ZIP 更新整合資料夾。
 3. **如需更新 Mac**，用原本配對嘅 macOS 用戶喺同一資料夾執行 `/bin/bash Install-Bridge.sh --upgrade`。如再次提示，允許存取「提醒事項」。腳本會備份舊 App。**唔好先卸載，唔使重新配對。**
 4. 等清單同步，再用一項測試提醒驗證。只升級唔會改現有清單權限；如你想保留之前嘅唯讀或部分權限，唔好喺新清單表單重新按 **Submit**。

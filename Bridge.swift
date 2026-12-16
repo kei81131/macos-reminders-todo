@@ -69,6 +69,9 @@ private struct Row: Encodable {
     let due: String?
     let alarm: Int64?
     let repeat_next_ms: Int64?
+    // Older HA builds ignore these and cannot issue extended routes or manual completions.
+    var route_next_ms: Int64? = nil
+    var route_rule: String? = nil
 }
 private struct Ack: Encodable {
     let id: String; let saved: Bool; let moved_uid: String?; let completed_uid: String?; let copied_uid: String?
@@ -257,12 +260,67 @@ private struct Reply: Decodable {
     let command: Command?; let edit_command: EditCommand?; let move_command: MoveCommand?
 }
 
-private struct DailySchedule {
+private struct RepeatSchedule {
     enum Alarm: Equatable { case none, relative(TimeInterval), absoluteOffset(TimeInterval) }
     let due: Date
     let next: Date
     let zone: TimeZone
     let alarm: Alarm
+    let daily: Bool
+    let ruleKey: String
+
+    // Pure date calculation for route-only schedules. Never rewrite an EventKit rule.
+    private static func advance(_ rule: EKRecurrenceRule, _ due: Date, _ cal: Calendar) -> (Date, String)? {
+        let interval = rule.interval
+        let weekdays = (rule.daysOfTheWeek ?? []).map { $0.dayOfTheWeek.rawValue }.sorted()
+        let monthDays = (rule.daysOfTheMonth ?? []).map { $0.intValue }
+        let months = (rule.monthsOfTheYear ?? []).map { $0.intValue }
+        let day = cal.component(.day, from: due), month = cal.component(.month, from: due)
+        guard (1...999).contains(interval), rule.recurrenceEnd == nil,
+              rule.daysOfTheYear?.isEmpty != false, rule.weeksOfTheYear?.isEmpty != false,
+              rule.setPositions?.isEmpty != false, (rule.daysOfTheWeek ?? []).allSatisfy({ $0.weekNumber == 0 }),
+              Set(weekdays).count == weekdays.count, weekdays.allSatisfy({ (1...7).contains($0) }),
+              monthDays.isEmpty || monthDays == [day], months.isEmpty || months == [month] else { return nil }
+        let signature = "\(rule.frequency.rawValue)|\(interval)|\(rule.firstDayOfTheWeek)|\(weekdays)|\(monthDays)|\(months)"
+        let next: Date?
+        switch rule.frequency {
+        case .daily:
+            guard weekdays.isEmpty, monthDays.isEmpty, months.isEmpty else { return nil }
+            next = cal.date(byAdding: .day, value: interval, to: due)
+        case .weekly:
+            let current = cal.component(.weekday, from: due)
+            guard monthDays.isEmpty, months.isEmpty, weekdays.isEmpty || weekdays.contains(current) else { return nil }
+            var delta = 7 * interval
+            if weekdays.count > 1 {
+                guard interval == 1 else { return nil } // multi-week anchors are ambiguous
+                delta = weekdays.map { ($0 - current + 6) % 7 + 1 }.min() ?? 7
+            }
+            next = cal.date(byAdding: .day, value: delta, to: due)
+        case .monthly, .yearly:
+            guard weekdays.isEmpty, rule.frequency == .yearly || months.isEmpty else { return nil }
+            // Calendar addition clamps Jan 31 to Feb 28. Skip invalid periods instead,
+            // always measuring from the original occurrence, not the clamped date.
+            let yearly = rule.frequency == .yearly
+            var candidate: Date?
+            for n in 1...12 {
+                guard let date = cal.date(byAdding: yearly ? .year : .month, value: n * interval, to: due),
+                      cal.component(.year, from: date) <= 9998 else { return nil }
+                if cal.component(.day, from: date) == day && (!yearly || cal.component(.month, from: date) == month) {
+                    candidate = date; break
+                }
+            }
+            next = candidate
+        @unknown default: return nil
+        }
+        guard let result = next, result > due, cal.component(.year, from: result) <= 9998,
+              cal.component(.second, from: result) == cal.component(.second, from: due) else { return nil }
+        return (result, signature)
+    }
+
+    func follows(_ previous: RepeatSchedule) -> Bool {
+        due == previous.next && zone == previous.zone && alarm == previous.alarm && ruleKey == previous.ruleKey
+    }
+
 
     init?(_ item: EKReminder) {
         self.init(completed: item.isCompleted, rules: item.recurrenceRules,
@@ -272,17 +330,15 @@ private struct DailySchedule {
     // The offline probe can check exactly the same rules without opening an EventKit store.
     init?(completed: Bool, rules: [EKRecurrenceRule]?, components: DateComponents?, alarms: [EKAlarm]) {
         guard !completed, let rules = rules, rules.count == 1,
-              let rule = rules.first, rule.frequency == .daily, rule.interval == 1, rule.recurrenceEnd == nil,
-              rule.daysOfTheWeek?.isEmpty != false, rule.daysOfTheMonth?.isEmpty != false,
-              rule.daysOfTheYear?.isEmpty != false, rule.weeksOfTheYear?.isEmpty != false,
-              rule.monthsOfTheYear?.isEmpty != false, rule.setPositions?.isEmpty != false,
+              let rule = rules.first,
               let parts = components, let y = parts.year, (1970...9998).contains(y),
               parts.month != nil, parts.day != nil, let hour = parts.hour, let minute = parts.minute,
               (parts.nanosecond ?? 0) == 0 else { return nil }
         var cal = parts.calendar ?? Calendar(identifier: .gregorian)
         guard cal.identifier == .gregorian else { return nil }
         cal.timeZone = parts.timeZone ?? .current
-        guard let due = cal.date(from: parts), let next = cal.date(byAdding: .day, value: 1, to: due),
+        guard parts.isValidDate(in: cal), let due = cal.date(from: parts),
+              let (next, key) = Self.advance(rule, due, cal),
               cal.component(.hour, from: due) == hour, cal.component(.minute, from: due) == minute,
               due.timeIntervalSince1970 >= 0,
               cal.component(.hour, from: next) == hour, cal.component(.minute, from: next) == minute else { return nil }
@@ -292,6 +348,14 @@ private struct DailySchedule {
             if let absolute = first.absoluteDate { self.alarm = .absoluteOffset(absolute.timeIntervalSince(due)) }
             else { self.alarm = .relative(first.relativeOffset) }
         } else { self.alarm = .none }
+        daily = rule.frequency == .daily && rule.interval == 1
+        // Extended routing is opt-in via its own metadata, and only for a single
+        // absolute display alarm exactly at the due time. No date-only fallback.
+        if !daily {
+            guard let alarm = alarms.first, alarm.type == .display, alarm.proximity == .none,
+                  alarm.absoluteDate == due else { return nil }
+        }
+        self.ruleKey = key
         self.due = due; self.next = next; self.zone = cal.timeZone
     }
 
@@ -454,13 +518,17 @@ private final class Pilot {
         let revision = hash("\(uid)|\(item.calendar.calendarIdentifier)|\(item.isCompleted)|\(item.lastModifiedDate?.timeIntervalSinceReferenceDate ?? 0)")
         let alarm = (item.alarms ?? []).filter { $0.structuredLocation == nil }.compactMap { $0.absoluteDate }.min()
         let date = due(item)
-        let daily = DailySchedule(item)
+        let schedule = RepeatSchedule(item)
         var provenance = [revision, title, date ?? "", alarm.map { String(ms($0)) } ?? ""]
-        if let daily = daily { provenance += ["daily", daily.zone.identifier, String(ms(daily.next)), String(describing: daily.alarm)] }
+        if let s = schedule {
+            provenance += [s.daily ? "daily" : s.ruleKey, s.zone.identifier, String(ms(s.next)), String(describing: s.alarm)]
+        }
         let version = hash(provenance.joined(separator: "|"))
         return Row(uid: uid, rev: version, title: title, done: item.isCompleted,
                    recurring: item.hasRecurrenceRules, due: date, alarm: alarm.map { ms($0) },
-                   repeat_next_ms: daily.map { ms($0.next) })
+                   repeat_next_ms: schedule.flatMap { $0.daily ? ms($0.next) : nil },
+                   route_next_ms: schedule.flatMap { $0.daily ? nil : ms($0.next) },
+                   route_rule: schedule.flatMap { $0.daily ? nil : hash($0.ruleKey) })
     }
 
     private func fetch(_ lists: [EKCalendar], completedNear date: Date? = nil, through end: Date? = nil,
@@ -860,10 +928,10 @@ private final class Pilot {
                   let original = items.first(where: {
                       $0.calendar.calendarIdentifier == from.calendarIdentifier && hash($0.calendarItemIdentifier) == command.uid
                   }), self.row(original).rev == command.rev, let due = self.due(original),
-                  let schedule = DailySchedule(original), ms(schedule.next) == route.occurrence.next_ms,
+                  let schedule = RepeatSchedule(original), ms(schedule.next) == route.occurrence.next_ms,
                   schedule.canComplete(at: Date()), let alarm = original.alarms?.first, alarm.type == .display,
                   let instant = alarm.absoluteDate, ms(instant) == route.alarm_ms,
-                  route.permits(original.title ?? "", now: ms()) else { reject("stale or unsupported daily alarm"); return }
+                  route.permits(original.title ?? "", now: ms()) else { reject("stale or unsupported repeat alarm"); return }
             if route.deleteCompleted {
                 guard from.title.lowercased() == "repeat", items.filter({ $0.calendar.calendarIdentifier == from.calendarIdentifier
                     && $0.title == original.title && self.due($0) == due }).count == 1
@@ -930,8 +998,8 @@ private final class Pilot {
                   let current = self.calendars()?[command.slot], current.allowsContentModifications,
                   current.calendarIdentifier == list.calendarIdentifier,
                   let item = items?.first(where: { hash($0.calendarItemIdentifier) == command.uid }),
-                  item.calendar.calendarIdentifier == current.calendarIdentifier, let schedule = DailySchedule(item),
-                  self.row(item).rev == command.rev, ms(schedule.next) == operation.next_ms else { report(); return }
+                  item.calendar.calendarIdentifier == current.calendarIdentifier, let schedule = RepeatSchedule(item),
+                  schedule.daily || copy != nil, self.row(item).rev == command.rev, ms(schedule.next) == operation.next_ms else { report(); return }
             let started = Date()
             guard schedule.canComplete(at: started) else { report(); return }
             var copyRevision: String?
@@ -977,9 +1045,8 @@ private final class Pilot {
                 self.fetch([freshList], using: fresh) { after in
                     guard let next = after?.first(where: { hash($0.calendarItemIdentifier) == command.uid }),
                           next.calendar.calendarIdentifier == freshList.calendarIdentifier,
-                          (next.title ?? "") == title, let observed = DailySchedule(next),
-                          observed.due == schedule.next, observed.zone == schedule.zone,
-                          observed.alarm == schedule.alarm else { retry(); return }
+                          (next.title ?? "") == title, let observed = RepeatSchedule(next),
+                          observed.follows(schedule) else { retry(); return }
                     self.fetch([freshList], completedNear: started, through: Date().addingTimeInterval(1), using: fresh) { completed in
                         let proof = (completed ?? []).filter {
                             $0.isCompleted && $0.calendar.calendarIdentifier == freshList.calendarIdentifier &&
@@ -1002,10 +1069,10 @@ private final class Pilot {
         }
     }
 
-    // Only called after a successful copy AND a verified daily transition. No caller
+    // Only called after a successful copy AND a verified repeat transition. No caller
     // supplies a deletion UID: it is derived locally from this one in-flight save.
     private func cleanupRoute(_ config: Pairing, _ copy: RouteProof, _ record: EKReminder,
-                              _ started: Date, _ title: String, _ schedule: DailySchedule,
+                              _ started: Date, _ title: String, _ schedule: RepeatSchedule,
                               _ copyRevision: String?, done: @escaping (Bool) -> Void) {
         let route = copy.route, command = route.occurrence.request
         let identifier = record.calendarItemIdentifier, captured = row(record)
@@ -1039,8 +1106,7 @@ private final class Pilot {
                 guard !active.contains(where: { $0.calendarItemIdentifier == identifier }),
                       next.count == 1, let original = next.first,
                       original.calendar.calendarIdentifier == source.calendarIdentifier, original.title == title,
-                      let daily = DailySchedule(original), daily.due == schedule.next, daily.zone == schedule.zone,
-                      daily.alarm == schedule.alarm, original.alarms?.first?.type == .display,
+                      let observed = RepeatSchedule(original), observed.follows(schedule), original.alarms?.first?.type == .display,
                       matches.count == 1, let destination = matches.first, copy.matches(self.row(destination)),
                       self.row(destination).rev == revision, destination.alarms?.count == 1,
                       destination.alarms?.first?.type == .display, destination.alarms?.first?.structuredLocation == nil
@@ -1284,8 +1350,8 @@ if args.count == 2 && args[1] == "--self-test" {
     print("PASS: daily route wire, expiry, copy fields and persistent occurrence reservation (synthetic only)")
     let repeatJSON = #"{"rid":"test","paired":true,"history_v1":true,"repeat_command":{"id":"test","slot":"from","uid":"item","rev":"revision","expires":100,"next_ms":86401000}}"#
     let repeatReply = try? JSONDecoder().decode(Reply.self, from: Data(repeatJSON.utf8))
-    func sample(_ stamp: String, frequency: EKRecurrenceFrequency = .daily, completed: Bool = false) -> DailySchedule? {
-        DailySchedule(completed: completed, rules: [EKRecurrenceRule(recurrenceWith: frequency, interval: 1, end: nil)],
+    func sample(_ stamp: String, frequency: EKRecurrenceFrequency = .daily, completed: Bool = false) -> RepeatSchedule? {
+        RepeatSchedule(completed: completed, rules: [EKRecurrenceRule(recurrenceWith: frequency, interval: 1, end: nil)],
                       components: DueUpdate.parse(stamp, timeZone: hk)?.components, alarms: [EKAlarm(relativeOffset: -60)])
     }
     guard repeatReply?.repeat_command?.request.uid == "item", repeatReply?.repeat_command?.next_ms == 86_401_000,
@@ -1299,6 +1365,41 @@ if args.count == 2 && args[1] == "--self-test" {
     }
     guard sample("2027-12-12T13:00:00Z", frequency: .weekly) == nil,
           sample("2027-12-12T13:00:00Z", completed: true) == nil else { exit(1) }
+    func routeSample(_ stamp: String, _ frequency: EKRecurrenceFrequency, _ interval: Int = 1,
+                     _ days: [EKWeekday] = [], _ day: Int? = nil, _ offset: Int = 0,
+                     end: EKRecurrenceEnd? = nil) -> RepeatSchedule? {
+        let weekdays = days.isEmpty ? nil : days.map { EKRecurrenceDayOfWeek($0) }
+        let rule = EKRecurrenceRule(recurrenceWith: frequency, interval: interval, daysOfTheWeek: weekdays,
+            daysOfTheMonth: day.map { [NSNumber(value: $0)] }, monthsOfTheYear: nil, weeksOfTheYear: nil,
+            daysOfTheYear: nil, setPositions: nil, end: end)
+        let instant = ISO8601DateFormatter().date(from: stamp) ?? Date(timeIntervalSince1970: 0)
+        return RepeatSchedule(completed: false, rules: [rule], components: DueUpdate.parse(stamp, timeZone: hk)?.components,
+                              alarms: [EKAlarm(absoluteDate: instant.addingTimeInterval(TimeInterval(offset)))])
+    }
+    let mwf: [EKWeekday] = [.monday, .wednesday, .friday]
+    let wed = "2026-12-16T08:00:00Z", fri = "2026-12-18T08:00:00Z", mon = "2026-12-21T08:00:00Z"
+    let cases: [(RepeatSchedule?, String)] = [
+        (routeSample(wed, .daily, 2), fri), (routeSample(wed, .weekly), "2026-12-23T08:00:00Z"),
+        (routeSample(wed, .weekly, 1, mwf), fri), (routeSample(fri, .weekly, 1, mwf), mon),
+        (routeSample(mon, .weekly, 1, mwf), "2026-12-23T08:00:00Z"),
+        (routeSample("2026-12-27T08:00:00Z", .monthly, 1, [], 27), "2027-01-27T08:00:00Z"),
+        (routeSample("2027-01-01T08:00:00Z", .monthly, 6, [], 1), "2027-07-01T08:00:00Z"),
+        (routeSample("2027-01-31T08:00:00Z", .monthly, 1, [], 31), "2027-03-31T08:00:00Z"),
+        (routeSample("2027-01-30T17:00:00Z", .monthly), "2027-03-30T17:00:00Z"),
+        (routeSample(wed, .yearly), "2027-12-16T08:00:00Z"),
+        (routeSample("2028-02-29T08:00:00Z", .yearly), "2032-02-29T08:00:00Z")]
+    for (n, pair) in cases.enumerated() {
+        guard let s = pair.0, !s.daily, ISO8601DateFormatter().string(from: s.next) == pair.1 else {
+            print("FAIL: repeat route date case \(n)"); exit(1)
+        }
+    }
+    guard let firstRoute = cases[2].0, cases[3].0?.follows(firstRoute) == true,
+          routeSample(fri, .weekly)?.follows(firstRoute) == false,
+          routeSample(wed, .weekly, 1, [.friday]) == nil, routeSample(wed, .weekly, 2, mwf) == nil,
+          routeSample(wed, .monthly, 1, [], 15) == nil, routeSample(wed, .yearly, 1, [], nil, -60) == nil,
+          routeSample(wed, .weekly, end: EKRecurrenceEnd(occurrenceCount: 2)) == nil,
+          routeSample("2026-12-16", .yearly) == nil else { print("FAIL: repeat route guard"); exit(1) }
+    print("PASS: extended routing, weekday wrap, six months, invalid month skips, leap years and rule drift")
     print("PASS: offline encryption, webhook, date, alarm, move, history, active paging, reopen and daily recurrence validation"); exit(0)
 }
 private let pilot = Pilot()
