@@ -1248,6 +1248,103 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HAError):
                 await handler(call)
             route.assert_awaited_once()
+            entities["todo.work"].config_entry_id = "mac"
+            call.data["delete_completed"] = True
+            await handler(call)
+            route.assert_awaited_with(*self.route_args, delete_completed=True)
+
+    async def cleanup_setup(self):
+        await self.route_setup()
+        self.catalog[FIRST] = "Repeat"
+        self.entry.options["edit"] = [FIRST, SECOND]
+        self.caps["route_cleanup_v1"] = True
+        self.assertEqual((await self.sync(**self.caps, lists=self.initial))[0], 200)
+        attributes = PilotTodo(self.bridge, FIRST, "R")._attr_extra_state_attributes
+        self.assertIs(attributes["mac_reminders_route_cleanup"], True)
+        self.assertNotIn("mac_reminders_route_cleanup", PilotTodo(self.bridge, SECOND, "W")._attr_extra_state_attributes)
+
+    async def queue_cleanup(self):
+        task = asyncio.create_task(self.bridge.route_repeat(*self.route_args, delete_completed=True))
+        await asyncio.sleep(0)
+        self.assertIsNotNone(self.bridge.pending)
+        return task
+
+    async def test_cleanup_requires_strict_opt_in_and_new_mac(self):
+        await self.route_setup()
+        self.catalog[FIRST] = "Repeat"
+        self.entry.options["edit"] = [FIRST, SECOND]
+        await self.sync(**self.caps)
+        for bad in (True, "true", 1, None):
+            with self.assertRaises(HAError):
+                await self.bridge.route_repeat(*self.route_args, delete_completed=bad)
+            self.assertIsNone(self.bridge.pending)
+        await self.cleanup_setup()
+        for bad in ("true", 1, None, []):
+            with self.assertRaises(HAError):
+                await self.bridge.route_repeat(*self.route_args, delete_completed=bad)
+        self.assertEqual((await self.sync(route_cleanup_v1=1))[0], 400)
+        self.assertEqual((await self.active_page(self.active_rows(50), **self.caps))[0], 200)
+        self.caps.pop("route_cleanup_v1")
+        self.assertEqual((await self.active_page([self.item], offset=50, last=True, **self.caps))[0], 400)
+
+    async def test_cleanup_cancels_on_permission_name_or_capability_change(self):
+        for change in ("edit", "capability", "rename", "attributes", "session"):
+            with self.subTest(change=change):
+                await self.cleanup_setup()
+                task = await self.queue_cleanup()
+                if change == "edit": self.entry.options["edit"] = [SECOND]
+                if change == "capability": self.caps.pop("route_cleanup_v1")
+                if change == "rename": self.catalog[FIRST] = "Work"
+                if change == "attributes": self.entry.options["attribute_lists"] = []
+                if change == "session": self.caps["sid"] = "8" * 32
+                reply = (await self.sync(**self.caps))[1]
+                self.assertNotIn("route_repeat_cleanup_command", reply)
+                self.assertNotIn("route_repeat_command", reply)
+                self.assertIsNone(reply["repeat_command"])
+                with self.assertRaises(HAError): await task
+
+    async def test_cleanup_requires_exact_proof_and_unique_copy_no_replay(self):
+        for case in ("deleted", "partial", "duplicate", "missing_next", "old_id", "unconfirmed", "still_active"):
+            with self.subTest(case=case):
+                await self.cleanup_setup()
+                proof = "9" * 64
+                if case == "old_id": self.initial[FIRST].append(dict(self.item, uid=proof, title="Other"))
+                task = await self.queue_cleanup()
+                reply = (await self.sync(**self.caps, lists=self.initial))[1]
+                self.assertNotIn("route_repeat_command", reply)
+                self.assertIsNone(reply["repeat_command"])
+                cmd = reply["route_repeat_cleanup_command"]
+                self.assertIs(cmd["delete_completed"], True)
+                self.assertNotIn("route_repeat_cleanup_command", (await self.sync(**self.caps))[1])
+                ack = dict(id=cmd["id"], saved=True, completed_uid=proof, copied_uid=self.copy["uid"])
+                if case != "partial": ack["deleted_uid"] = proof
+                if case == "unconfirmed": ack = dict(id=cmd["id"], saved=False)
+                state = {FIRST: [] if case == "missing_next" else [self.after], SECOND: [self.copy]}
+                if case == "duplicate": state[SECOND].append(dict(self.copy, uid="8" * 64))
+                if case == "still_active": state[FIRST].append(dict(self.item, uid=proof))
+                await self.sync(**self.caps, lists=state, ack=dict(ack, id="e" * 32))
+                self.assertFalse(task.done())
+                self.assertEqual((await self.sync(**self.caps, lists=state, ack=ack))[0], 200)
+                if case == "deleted": await task
+                elif case == "partial":
+                    with self.assertRaisesRegex(HAError, "REPEAT_ROUTED_CLEANUP_UNCONFIRMED"): await task
+                else:
+                    with self.assertRaisesRegex(HAError, "Repeat not confirmed"): await task
+                self.assertIsNone(self.bridge.pending)
+                self.assertNotIn("route_repeat_cleanup_command", (await self.sync(**self.caps, lists=state, ack=ack))[1])
+
+    async def test_cleanup_rejects_invalid_ack_and_unsolicited_deletion(self):
+        await self.cleanup_setup()
+        task = await self.queue_route()
+        reply = (await self.sync(**self.caps))[1]
+        cmd = reply["route_repeat_command"]
+        self.assertNotIn("delete_completed", cmd)
+        ack = dict(id=cmd["id"], saved=True, completed_uid="9" * 64, copied_uid=self.copy["uid"], deleted_uid="9" * 64)
+        for invalid in (dict(ack, deleted_uid="8" * 64), dict(ack, deleted_uid=True),
+                        dict(id=cmd["id"], saved=True, deleted_uid=None)):
+            self.assertEqual((await self.sync(**self.caps, ack=invalid))[0], 400)
+        await self.sync(**self.caps, lists={FIRST: [self.after], SECOND: [self.copy]}, ack=ack)
+        with self.assertRaises(HAError): await task
 
     async def test_route_invalid_ack_or_capability_and_page_changes(self):
         await self.route_setup()

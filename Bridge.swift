@@ -51,7 +51,7 @@ private func endpoint(_ value: String) -> URL? {
 private func ms(_ d: Date = Date()) -> Int64 { Int64((d.timeIntervalSince1970 * 1000).rounded(.down)) }
 private func rid() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
 
-private struct Pairing { let url: URL; let key: SymmetricKey }
+private struct Pairing: Equatable { let url: URL; let key: SymmetricKey }
 private func pairing(at file: URL) -> Pairing? {
     guard let raw = try? String(contentsOf: file, encoding: .utf8) else { return nil }
     let parts = raw.split(whereSeparator: { $0.isNewline })
@@ -72,7 +72,10 @@ private struct Row: Encodable {
 }
 private struct Ack: Encodable {
     let id: String; let saved: Bool; let moved_uid: String?; let completed_uid: String?; let copied_uid: String?
-    init(id: String, saved: Bool, moved_uid: String? = nil, copied_uid: String? = nil, completed_uid: String? = nil) {
+    let deleted_uid: String?
+    init(id: String, saved: Bool, moved_uid: String? = nil, copied_uid: String? = nil,
+         completed_uid: String? = nil, deleted_uid: String? = nil) {
+        self.deleted_uid = deleted_uid
         self.copied_uid = copied_uid
         self.id = id; self.saved = saved; self.moved_uid = moved_uid; self.completed_uid = completed_uid
     }
@@ -98,6 +101,7 @@ private struct Snapshot: Encodable {
     let active_page: ActivePage?
     let active_lists: [String: [Row]]?
     let route_repeat_v1 = true
+    let route_cleanup_v1 = true
     let v = 2; let edit_v1 = true; let move_v1 = true; let move_rename_v1 = true; let history_capable_v1 = true
     let history_v1: Bool?
     let ts: Int64; let rid: String; let sid: String
@@ -171,13 +175,15 @@ private struct RouteCommand: Decodable {
     let destination: String
     let new_title: String
     let alarm_ms: Int64
-    enum CodingKeys: String, CodingKey { case destination, new_title, alarm_ms }
+    let deleteCompleted: Bool
+    enum CodingKeys: String, CodingKey { case destination, new_title, alarm_ms, delete_completed }
     init(from decoder: Decoder) throws {
         occurrence = try RepeatCommand(from: decoder)
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         destination = try fields.decode(String.self, forKey: .destination)
         new_title = try fields.decode(String.self, forKey: .new_title)
         alarm_ms = try fields.decode(Int64.self, forKey: .alarm_ms)
+        deleteCompleted = try fields.decodeIfPresent(Bool.self, forKey: .delete_completed) ?? false
     }
     func permits(_ title: String, now: Int64) -> Bool {
         let command = occurrence.request
@@ -221,6 +227,7 @@ private struct RouteProof {
     let route: RouteCommand
     let uid: String
     let due: String
+    var priorIDs: Set<String>? = nil
 
     func matches(_ row: Row) -> Bool {
         row.uid == uid && row.title == route.new_title && !row.done && !row.recurring
@@ -243,6 +250,7 @@ private struct Reply: Decodable {
     let reopen_command: ReopenCommand?
     let repeat_command: RepeatCommand?
     let route_repeat_command: RouteCommand?
+    let route_repeat_cleanup_command: RouteCommand?
     let move_rename_command: MoveRenameCommand?
     let rid: String; let paired: Bool; let selection: [String]?; let policy: String?
     let history_v1: Bool?
@@ -402,7 +410,8 @@ private final class Pilot {
         out.seekToEndOfFile(); out.write(Data("\(iso.string(from: Date())) \(message)\n".utf8)); out.closeFile()
     }
 
-    func calendars() -> [String: EKCalendar]? {
+    func calendars(using alternate: EKEventStore? = nil) -> [String: EKCalendar]? {
+        let store = alternate ?? self.store
         // Never auto-select or transfer reminders from other types of account.
         let sources = store.sources.filter { $0.sourceType == .calDAV && $0.title == "iCloud" }
         guard sources.count == 1 else { return nil }
@@ -600,9 +609,11 @@ private final class Pilot {
                 self.historyReady = !changed && newMode
                 if changed { self.historyDirty = true }
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
-                if let route = reply.route_repeat_command {
+                if let route = reply.route_repeat_cleanup_command ?? reply.route_repeat_command {
                     let command = route.occurrence.request
-                    if !changed, newMode, self.activePaging, lists != nil, reply.repeat_command == nil,
+                    let cleanup = reply.route_repeat_cleanup_command != nil
+                    if route.deleteCompleted == cleanup, !cleanup || reply.route_repeat_command == nil,
+                       !changed, newMode, self.activePaging, lists != nil, reply.repeat_command == nil,
                        reply.command == nil, reply.edit_command == nil, reply.move_command == nil,
                        reply.move_rename_command == nil, reply.reopen_command == nil,
                        self.selected.contains(command.slot), self.selected.contains(route.destination) {
@@ -819,7 +830,7 @@ private final class Pilot {
 
     // Two distinct saves, never a move. Only a fresh read of the exact new UID
     // and the unchanged original may unlock completion. Never delete or retry a copy.
-    private func routeRepeat(_ config: Pairing, _ route: RouteCommand) {
+    private func routeRepeat(_ config: Pairing, _ route: RouteCommand, baseline: Set<String>? = nil) {
         let command = route.occurrence.request
         func reject(_ reason: String) {
             ack = Ack(id: command.id, saved: false)
@@ -830,6 +841,19 @@ private final class Pilot {
               EKEventStore.authorizationStatus(for: .reminder) == .authorized,
               let lists = calendars(), let source = lists[command.slot], let target = lists[route.destination],
               source.allowsContentModifications, target.allowsContentModifications else { reject("list not writable"); return }
+        if route.deleteCompleted {
+            guard source.title.lowercased() == "repeat", command.expires > ms(), command.expires <= ms() + 13_000,
+                  command.id.count == 32, command.id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  pairing(at: root.appendingPathComponent("endpoint")) == config else { reject("cleanup scope unavailable"); return }
+            if baseline == nil {
+                // Snapshot the entire completion interval that subsequent reads can see.
+                self.fetch([source], completedNear: Date().addingTimeInterval(-2), through: Date().addingTimeInterval(1)) { rows in
+                    guard let rows = rows else { reject("cannot verify prior completions"); return }
+                    self.routeRepeat(config, route, baseline: Set(rows.map { hash($0.calendarItemIdentifier) }))
+                }
+                return
+            }
+        }
         fetch([source, target]) { items in
             guard let items = items, let lists = self.calendars(), let from = lists[command.slot],
                   let to = lists[route.destination], from.allowsContentModifications, to.allowsContentModifications,
@@ -840,6 +864,11 @@ private final class Pilot {
                   schedule.canComplete(at: Date()), let alarm = original.alarms?.first, alarm.type == .display,
                   let instant = alarm.absoluteDate, ms(instant) == route.alarm_ms,
                   route.permits(original.title ?? "", now: ms()) else { reject("stale or unsupported daily alarm"); return }
+            if route.deleteCompleted {
+                guard from.title.lowercased() == "repeat", items.filter({ $0.calendar.calendarIdentifier == from.calendarIdentifier
+                    && $0.title == original.title && self.due($0) == due }).count == 1
+                    else { reject("ambiguous source"); return }
+            }
             let existing = items.filter { $0.calendar.calendarIdentifier == to.calendarIdentifier }
             guard !existing.contains(where: { item in
                 item.title == route.new_title && self.due(item) == due && self.row(item).alarm == route.alarm_ms
@@ -860,7 +889,8 @@ private final class Pilot {
             guard !createdID.isEmpty else {
                 self.store.reset(); reject("missing copy ID; check both lists"); return
             }
-            let proof = RouteProof(route: route, uid: hash(createdID), due: due)
+            let prior = baseline.map { $0.union(items.map { hash($0.calendarItemIdentifier) }) }
+            let proof = RouteProof(route: route, uid: hash(createdID), due: due, priorIDs: prior)
             guard proof.uid != command.uid, !existing.contains(where: { hash($0.calendarItemIdentifier) == proof.uid }) else {
                 self.store.reset(); reject("ambiguous copy; check both lists"); return
             }
@@ -871,10 +901,14 @@ private final class Pilot {
 
     private func completeRepeat(_ config: Pairing, _ operation: RepeatCommand, copy: RouteProof? = nil) {
         let command = operation.request
-        func report(_ proof: String? = nil) {
-            ack = Ack(id: command.id, saved: proof != nil, copied_uid: proof == nil ? nil : copy?.uid, completed_uid: proof)
+        func report(_ proof: String? = nil, deleted: Bool = false) {
+            ack = Ack(id: command.id, saved: proof != nil, copied_uid: proof == nil ? nil : copy?.uid,
+                      completed_uid: proof, deleted_uid: deleted ? proof : nil)
             historyDirty = true
-            if copy != nil {
+            if copy?.route.deleteCompleted == true, proof != nil {
+                log(deleted ? "ROUTED: new Repeat completion removed and both lists verified locally."
+                            : "ROUTED: cleanup not confirmed. Check both lists. No retry.")
+            } else if copy != nil {
                 log(proof == nil ? "ROUTE UNCONFIRMED: copy may exist; check both lists and next occurrence. No retry."
                                  : "ROUTED: copy, completion and next schedule verified locally.")
             } else {
@@ -900,6 +934,7 @@ private final class Pilot {
                   self.row(item).rev == command.rev, ms(schedule.next) == operation.next_ms else { report(); return }
             let started = Date()
             guard schedule.canComplete(at: started) else { report(); return }
+            var copyRevision: String?
             if let copy = copy {
                 guard copy.route.permits(item.title ?? "", now: ms()),
                       let target = self.calendars()?[copy.route.destination], target.allowsContentModifications,
@@ -908,6 +943,15 @@ private final class Pilot {
                       copy.matches(self.row(result)), result.alarms?.count == 1,
                       result.alarms?.first?.type == .display, result.alarms?.first?.structuredLocation == nil
                       else { report(); return }
+                if copy.route.deleteCompleted {
+                    guard current.title.lowercased() == "repeat", let active = items,
+                          active.filter({ $0.calendar.calendarIdentifier == current.calendarIdentifier &&
+                              $0.title == item.title && self.due($0) == copy.due }).count == 1,
+                          active.filter({ $0.calendar.calendarIdentifier == target.calendarIdentifier &&
+                              $0.title == copy.route.new_title && self.due($0) == copy.due &&
+                              self.row($0).alarm == copy.route.alarm_ms }).count == 1 else { report(); return }
+                    copyRevision = self.row(result).rev
+                }
             }
             // Ignore a retransmitted/stale occurrence while EventKit publishes a save.
             // A newly displayed occurrence has a different due instant and is not blocked.
@@ -940,15 +984,92 @@ private final class Pilot {
                         let proof = (completed ?? []).filter {
                             $0.isCompleted && $0.calendar.calendarIdentifier == freshList.calendarIdentifier &&
                             ($0.title ?? "") == title && self.due($0) == oldDue &&
-                            hash($0.calendarItemIdentifier) != command.uid
+                            hash($0.calendarItemIdentifier) != command.uid &&
+                            copy?.priorIDs?.contains(hash($0.calendarItemIdentifier)) != true
                         }
+                        if copy?.route.deleteCompleted == true && proof.count > 1 { report(); return }
                         guard proof.count == 1, let record = proof.first else { retry(); return }
-                        report(hash(record.calendarItemIdentifier))
+                        let completedUID = hash(record.calendarItemIdentifier)
+                        if let copy = copy, copy.route.deleteCompleted {
+                            self.cleanupRoute(config, copy, record, started, title, schedule, copyRevision) { deleted in
+                                report(completedUID, deleted: deleted)
+                            }
+                        } else { report(completedUID) }
                     }
                 }
             }
             verify()
         }
+    }
+
+    // Only called after a successful copy AND a verified daily transition. No caller
+    // supplies a deletion UID: it is derived locally from this one in-flight save.
+    private func cleanupRoute(_ config: Pairing, _ copy: RouteProof, _ record: EKReminder,
+                              _ started: Date, _ title: String, _ schedule: DailySchedule,
+                              _ copyRevision: String?, done: @escaping (Bool) -> Void) {
+        let route = copy.route, command = route.occurrence.request
+        let identifier = record.calendarItemIdentifier, captured = row(record)
+        let finished = record.completionDate, notes = record.notes, priority = record.priority
+        guard let prior = copy.priorIDs, !identifier.isEmpty, !prior.contains(captured.uid),
+              captured.uid != command.uid, captured.uid != copy.uid, !record.hasRecurrenceRules,
+              let stamp = finished, stamp.timeIntervalSince1970 >= floor(started.timeIntervalSince1970),
+              stamp <= Date().addingTimeInterval(1), let revision = copyRevision else { done(false); return }
+
+        func permitted() -> Bool {
+            return historyMode && activePaging && selected.contains(command.slot) && selected.contains(route.destination)
+                && command.expires > ms() && EKEventStore.authorizationStatus(for: .reminder) == .authorized
+                && pairing(at: root.appendingPathComponent("endpoint")) == config
+        }
+        func exactRecord(_ item: EKReminder) -> Bool {
+            item.calendarItemIdentifier == identifier && item.isCompleted && !item.hasRecurrenceRules
+                && hash(item.calendar.calendarIdentifier) == command.slot && item.title == title
+                && due(item) == copy.due && item.completionDate == stamp && row(item).rev == captured.rev
+                && item.notes == notes && item.priority == priority
+        }
+        func check(_ removed: Bool) {
+            let fresh = EKEventStore()
+            guard permitted(), let lists = calendars(using: fresh), let source = lists[command.slot],
+                  let target = lists[route.destination], source.title.lowercased() == "repeat",
+                  source.allowsContentModifications, target.allowsContentModifications else { done(false); return }
+            self.fetch([source, target], using: fresh) { active in
+                guard let active = active, permitted() else { done(false); return }
+                let next = active.filter { hash($0.calendarItemIdentifier) == command.uid }
+                let matches = active.filter { $0.calendar.calendarIdentifier == target.calendarIdentifier &&
+                    $0.title == route.new_title && self.due($0) == copy.due && self.row($0).alarm == route.alarm_ms }
+                guard !active.contains(where: { $0.calendarItemIdentifier == identifier }),
+                      next.count == 1, let original = next.first,
+                      original.calendar.calendarIdentifier == source.calendarIdentifier, original.title == title,
+                      let daily = DailySchedule(original), daily.due == schedule.next, daily.zone == schedule.zone,
+                      daily.alarm == schedule.alarm, original.alarms?.first?.type == .display,
+                      matches.count == 1, let destination = matches.first, copy.matches(self.row(destination)),
+                      self.row(destination).rev == revision, destination.alarms?.count == 1,
+                      destination.alarms?.first?.type == .display, destination.alarms?.first?.structuredLocation == nil
+                      else { done(false); return }
+                let nextRevision = self.row(original).rev
+                self.fetch([source], completedNear: started, through: Date().addingTimeInterval(1), using: fresh) { rows in
+                    guard let rows = rows, permitted(),
+                          let liveNext = fresh.calendarItem(withIdentifier: original.calendarItemIdentifier) as? EKReminder,
+                          self.row(liveNext).rev == nextRevision,
+                          let liveCopy = fresh.calendarItem(withIdentifier: destination.calendarItemIdentifier) as? EKReminder,
+                          self.row(liveCopy).rev == revision, copy.matches(self.row(liveCopy)) else { done(false); return }
+                    let added = rows.filter { !prior.contains(hash($0.calendarItemIdentifier)) }
+                    if removed {
+                        // Read back once. Never retry the removal, even on an ambiguous error.
+                        done(added.isEmpty && !rows.contains { $0.calendarItemIdentifier == identifier }
+                             && fresh.calendarItem(withIdentifier: identifier) == nil)
+                        return
+                    }
+                    guard added.count == 1, let candidate = added.first, exactRecord(candidate),
+                          let current = fresh.calendarItem(withIdentifier: identifier) as? EKReminder, exactRecord(current),
+                          source.title.lowercased() == "repeat", source.allowsContentModifications,
+                          target.allowsContentModifications, permitted() else { done(false); return }
+                    do { try fresh.remove(current, commit: true) }
+                    catch { done(false); return }
+                    check(true)
+                }
+            }
+        }
+        check(false)
     }
 
     private func write(_ config: Pairing, _ command: Command, changes: EditChanges? = nil) {
@@ -1140,7 +1261,15 @@ if args.count == 2 && args[1] == "--self-test" {
           decodedRoute.command == nil, routing.occurrence.next_ms == 86402000,
           routing.permits("交表工作", now: 1000), !routing.permits("其他工作", now: 1000),
           !routing.permits("交表工作", now: 2000), !routing.permits("交表工作", now: 11000),
-          activeWire["route_repeat_v1"] as? Bool == true else { exit(1) }
+          activeWire["route_repeat_v1"] as? Bool == true, !routing.deleteCompleted,
+          activeWire["route_cleanup_v1"] as? Bool == true else { exit(1) }
+    let cleanupJSON = routingJSON.replacingOccurrences(of: "route_repeat_command", with: "route_repeat_cleanup_command")
+        .replacingOccurrences(of: #""alarm_ms":2000"#, with: #""alarm_ms":2000,"delete_completed":true"#)
+    let cleanupReply = try JSONDecoder().decode(Reply.self, from: Data(cleanupJSON.utf8))
+    guard cleanupReply.route_repeat_command == nil, cleanupReply.route_repeat_cleanup_command?.deleteCompleted == true,
+          (try? JSONDecoder().decode(Reply.self, from: Data(cleanupJSON.replacingOccurrences(of: #""delete_completed":true"#, with: #""delete_completed":1"#).utf8))) == nil
+          else { exit(1) }
+    print("PASS: independent opt-in Repeat cleanup wire (synthetic only)")
     let checkCopy = RouteProof(route: routing, uid: demo, due: "test")
     func sampleCopy(done: Bool = false, repeatRule: Bool = false, alarm: Int64 = 2000) -> Row {
         Row(uid: demo, rev: demo, title: "交表", done: done, recurring: repeatRule, due: "test", alarm: alarm, repeat_next_ms: nil)

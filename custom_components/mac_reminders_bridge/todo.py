@@ -65,6 +65,8 @@ class PilotTodo(TodoListEntity):
                   and self.slot in self.bridge.attribute_lists)
         if expose:
             attributes["all_todos"] = []
+            if self.bridge.cleanup_supported(self.slot):
+                attributes["mac_reminders_route_cleanup"] = True
         todos = []
         for row in self.bridge.lists.get(self.slot, {}).values():
             uid = occurrence_uid(row)

@@ -66,3 +66,10 @@ route_repeat:
       required: true
       selector:
         text:
+    delete_completed:
+      name: Delete only this new Repeat completion from iCloud
+      description: Off by default. Requires an updated Mac and an editable source named Repeat. Never retry a partial result.
+      required: false
+      default: false
+      selector:
+        boolean:

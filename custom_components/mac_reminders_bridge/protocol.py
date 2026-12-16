@@ -188,6 +188,8 @@ def validate_active_page(page, lists):
 
 def valid_ack(value):
     return (isinstance(value, dict) and _match(REQ_ID, value.get("id")) and type(value.get("saved")) is bool
+            and ("deleted_uid" not in value or ("copied_uid" in value and "completed_uid" in value
+                                                and value["deleted_uid"] == value["completed_uid"]))
             and not {"moved_uid", "completed_uid"} <= value.keys()
             and ("copied_uid" not in value or ("completed_uid" in value and value["copied_uid"] != value["completed_uid"]))
             and all(value["saved"] and valid_id(value[field])

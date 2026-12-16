@@ -1,0 +1,321 @@
+[
+  {
+    "id": "dc425a8b2108e200",
+    "type": "tab",
+    "label": "iCloud Repeat V4.2 - daily routing",
+    "disabled": false,
+    "info": "Standalone Repeat only. Disable ALL old Repeat writers (V4/V4.1), keep TT1 V3. Choose the same HA server in all four HA nodes. Only one HA should write. Requires HA and Mac Bridge v0.9.0-beta.2 for cleanup. REPEAT_MODE=preview never writes, test uses only the manual TEST button, auto_test accepts one write per function start via list change or sensor. Both tests require just one exact 分流測試工作. auto routes ALL eligible items. Manual Preview never writes. REPEAT_DELETE_COMPLETED is a string: false preserves history; true permanently requests removal of ONLY the new completion in the iCloud list named Repeat after routing. No bulk deletion, no effect on manual completions. If cleanup or routing is unconfirmed, check Apple Reminders; do not retry.",
+    "env": [
+      {
+        "name": "REPEAT_MODE",
+        "type": "str",
+        "value": "preview"
+      },
+      {
+        "name": "REPEAT_DELETE_COMPLETED",
+        "type": "str",
+        "value": "false"
+      }
+    ]
+  },
+  {
+    "id": "dc425a8b2108e201",
+    "type": "server-state-changed",
+    "z": "dc425a8b2108e200",
+    "name": "Repeat sensor > 0",
+    "server": "",
+    "version": 6,
+    "outputs": 2,
+    "exposeAsEntityConfig": "",
+    "entities": {
+      "entity": [
+        "sensor.icloud_repeat_upcoming_reminders"
+      ],
+      "substring": [],
+      "regex": []
+    },
+    "outputInitially": false,
+    "stateType": "str",
+    "ifState": "0",
+    "ifStateType": "num",
+    "ifStateOperator": "gt",
+    "outputOnlyOnStateChange": true,
+    "for": "0",
+    "forType": "num",
+    "forUnits": "minutes",
+    "ignorePrevStateNull": false,
+    "ignorePrevStateUnknown": false,
+    "ignorePrevStateUnavailable": false,
+    "ignoreCurrentStateUnknown": true,
+    "ignoreCurrentStateUnavailable": true,
+    "outputProperties": [
+      {
+        "property": "repeatCount",
+        "propertyType": "msg",
+        "value": "string",
+        "valueType": "entityState"
+      }
+    ],
+    "x": 175,
+    "y": 80,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ],
+      []
+    ]
+  },
+  {
+    "id": "dc425a8b2108e202",
+    "type": "server-state-changed",
+    "z": "dc425a8b2108e200",
+    "name": "Repeat list changes",
+    "server": "",
+    "version": 6,
+    "outputs": 1,
+    "exposeAsEntityConfig": "",
+    "entities": {
+      "entity": [
+        "todo.icloud_repeat"
+      ],
+      "substring": [],
+      "regex": []
+    },
+    "outputInitially": false,
+    "stateType": "str",
+    "ifState": "",
+    "ifStateType": "str",
+    "ifStateOperator": "is",
+    "outputOnlyOnStateChange": false,
+    "for": "0",
+    "forType": "num",
+    "forUnits": "minutes",
+    "ignorePrevStateNull": true,
+    "ignorePrevStateUnknown": true,
+    "ignorePrevStateUnavailable": true,
+    "ignoreCurrentStateUnknown": true,
+    "ignoreCurrentStateUnavailable": true,
+    "outputProperties": [
+      {
+        "property": "data",
+        "propertyType": "msg",
+        "value": "",
+        "valueType": "eventData"
+      }
+    ],
+    "x": 175,
+    "y": 140,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ]
+    ]
+  },
+  {
+    "id": "dc425a8b2108e203",
+    "type": "inject",
+    "z": "dc425a8b2108e200",
+    "name": "Preview · no write",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "payload": "preview",
+    "payloadType": "str",
+    "x": 175,
+    "y": 205,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ]
+    ]
+  },
+  {
+    "id": "dc425a8b2108e204",
+    "type": "api-current-state",
+    "z": "dc425a8b2108e200",
+    "name": "Read Repeat",
+    "server": "",
+    "version": 3,
+    "outputs": 1,
+    "halt_if": "",
+    "halt_if_type": "str",
+    "halt_if_compare": "is",
+    "state_type": "str",
+    "blockInputOverrides": true,
+    "entity_id": "todo.icloud_repeat",
+    "outputProperties": [
+      {
+        "property": "repeatSource",
+        "propertyType": "msg",
+        "value": "",
+        "valueType": "entity"
+      }
+    ],
+    "for": "0",
+    "forType": "num",
+    "forUnits": "minutes",
+    "override_topic": false,
+    "state_location": "payload",
+    "override_payload": "msg",
+    "entity_location": "repeatSource",
+    "override_data": "msg",
+    "x": 890,
+    "y": 85,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ]
+    ]
+  },
+  {
+    "id": "dc425a8b2108e205",
+    "type": "api-call-service",
+    "z": "dc425a8b2108e200",
+    "name": "Route one daily occurrence",
+    "server": "",
+    "version": 7,
+    "debugenabled": false,
+    "action": "mac_reminders_bridge.route_repeat",
+    "floorId": [],
+    "areaId": [],
+    "deviceId": [],
+    "entityId": [],
+    "labelId": [],
+    "data": "routeData",
+    "dataType": "jsonata",
+    "mergeContext": "",
+    "mustacheAltTags": false,
+    "outputProperties": [],
+    "queue": "none",
+    "blockInputOverrides": true,
+    "domain": "mac_reminders_bridge",
+    "service": "route_repeat",
+    "x": 900,
+    "y": 185,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ]
+    ]
+  },
+  {
+    "id": "dc425a8b2108e206",
+    "type": "debug",
+    "z": "dc425a8b2108e200",
+    "name": "Repeat V4.2 result",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 895,
+    "y": 295,
+    "wires": []
+  },
+  {
+    "id": "dc425a8b2108e207",
+    "type": "catch",
+    "z": "dc425a8b2108e200",
+    "name": "Read / route error",
+    "scope": [
+      "dc425a8b2108e204",
+      "dc425a8b2108e205"
+    ],
+    "uncaught": false,
+    "x": 505,
+    "y": 410,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ]
+    ]
+  },
+  {
+    "id": "dc425a8b2108e208",
+    "type": "function",
+    "z": "dc425a8b2108e200",
+    "name": "Repeat · verify & serialize",
+    "func": "const SOURCE = 'todo.icloud_repeat';\nconst ROUTES = {'購物車':'todo.icloud_gou_wu_che','出門口':'todo.icloud_chu_men_kou','工作':'todo.icloud_gong_zuo'};\nconst TEST = '分流測試工作';\nconst mode = env.get('REPEAT_MODE');\nconst autoTest = mode === 'auto_test';\nconst flag = env.get('REPEAT_DELETE_COMPLETED');\nconst cleanup = flag === 'true';\nconst flagValid = flag === 'false' || cleanup;\nconst supportsCleanup = s => s?.attributes?.mac_reminders_route_cleanup === true;\nconst now = Date.now(), end = (Math.floor(now/60000)+11)*60000;\nconst ttl = 45000;\nfunction candidates(s) {\n    if (s?.entity_id !== SOURCE || typeof s.state !== 'string' || !/^\\d+$/.test(s.state)\n        || s.attributes?.mac_reminders_bridge !== true || !Array.isArray(s.attributes.all_todos)) return null;\n    const rows = s.attributes.all_todos, ids = new Map();\n    for (const row of rows) ids.set(row?.todo_id, (ids.get(row?.todo_id) || 0) + 1);\n    const eligible = [];\n    for (const row of rows) {\n        if (row?.is_recurring !== true || row.completed !== false || row.status !== 'notStarted'\n            || typeof row.todo_id !== 'string' || !/^[a-f0-9]{64}$/.test(row.todo_id) || ids.get(row.todo_id) !== 1\n            || typeof row.reminder !== 'string' || typeof row.subject !== 'string') continue;\n        const ts = Date.parse(row.reminder);\n        if (!Number.isFinite(ts) || ts <= now || ts >= end) continue;\n        const from = row.subject.trimEnd();\n        const suffix = Object.keys(ROUTES).find(k => from.endsWith(k));\n        const new_title = suffix ? from.slice(0,-suffix.length).trimEnd() : from;\n        if (!new_title.trim() || Array.from(from).length > 180 || /[\\x00-\\x1f\\x7f]/.test(from)) continue;\n        const destination = suffix ? ROUTES[suffix] : 'todo.icloud_tt1';\n        const token = row.repeat_route_token;\n        const ready = flagValid && (!cleanup || supportsCleanup(s)) && typeof token === 'string' && /^[a-f0-9]{64}$/.test(token)\n            && s.attributes.mac_reminders_complete === true && s.attributes.mac_reminders_move === true;\n        eligible.push({ from:row.subject, item:row.todo_id, token, ready, destination, new_title, ts,\n            key:row.todo_id + ':' + (ready ? token : ts + ':' + destination) });\n    }\n    return eligible.sort((a,b) => a.ts-b.ts || a.item.localeCompare(b.item));\n}\nfunction report(status, extra={}) {return {payload:{status,...extra}};}\nfunction endRun(status, extra={}) {context.set('busy',null);return [null,null,report(status,extra)];}\nfunction halt(partial=false) {\n    context.set('halted',true);\n    if (partial) return endRun('REPEAT_ROUTED_CLEANUP_UNCONFIRMED',{\n        next:'Route confirmed. Check the new completion in Apple Reminders. Do not re-route.'});\n    return endRun('REPEAT_UNCONFIRMED',{next:'Check both lists, completed history and next occurrence. No automatic retry.'});\n}\nfunction ledger(name) {return new Map((context.get(name)||[]).filter(([,ts]) => ts > now));}\nfunction readNext(state) {\n    state.readId++;\n    state.step='read'; state.since=now;\n    context.set('busy',state);\n    return {repeatV4:{id:state.id,readId:state.readId,step:'read'}};\n}\nconst step = msg.repeatV4;\nlet busy = context.get('busy');\nif (!step) {\n    let trigger, only = null;\n    if (msg.payload === 'preview') trigger='manual';\n    else if (msg.payload === 'minute_check') {\n        // Two alarms can enter and leave the rolling window with no change in the count.\n        if (mode!=='auto' || busy || context.get('halted')) return null;\n        trigger='minute';\n    } else if (msg.payload === 'route_one_test') {\n        if (mode !== 'test') return [null,null,report('TEST_DISABLED')];\n        trigger='test';\n    } else if (typeof msg.repeatCount === 'string' && /^[1-9]\\d*$/.test(msg.repeatCount)) trigger='sensor';\n    else {\n        const e = msg.data;\n        if (e?.entity_id !== SOURCE) return null;\n        const before=candidates(e.old_state), after=candidates(e.new_state);\n        if (!before || !after) return null;\n        const old = new Set(before.map(c=>c.key));\n        only=after.filter(c=>!old.has(c.key) && (!autoTest || c.from===TEST)).map(c=>c.key);\n        if (!only.length) return null;\n        trigger='list_change';\n    }\n    const write = trigger==='test' || (mode==='auto' && trigger!=='manual')\n        || (autoTest && (trigger==='sensor' || trigger==='list_change'));\n    if (!write) return [{repeatV4:{step:'preview',trigger,only,since:now}},null,null];\n    if (!flagValid) return [null,null,report('REPEAT_INVALID_DELETE_SETTING')];\n    if (context.get('halted')) return [null,null,report('REPEAT_PAUSED')];\n    if (autoTest && context.get('autoTestSubmitted')) return null;\n    if (busy && now-busy.since >= ttl) {\n        if (busy.step==='write') return halt();\n        context.set('busy',null); busy=null;\n    }\n    if (busy) {\n        if (trigger==='test') return [null,null,report('TEST_BUSY')];\n        // Merge only the request to read, never replay a saved action or stale fields.\n        busy.rescan=true; context.set('busy',busy); return null;\n    }\n    const id=(context.get('sequence')||0)+1;\n    context.set('sequence',id);\n    return [readNext({id,mode,cleanup,trigger,only,readId:0,rescan:false}),null,null];\n}\nif (step.step==='preview') {\n    if (msg.error || !Number.isFinite(step.since) || now<step.since || now-step.since>=ttl) return [null,null,report('REPEAT_READ_ERROR')];\n    const rows = candidates(msg.repeatSource);\n    if (!rows) return [null,null,report('REPEAT_UNAVAILABLE')];\n    const seen = ledger('seen'), routes = {};\n    const chosen=[];\n    let suppressed_count=0;\n    const manual = step.trigger==='manual';\n    const wanted=step.only && new Set(step.only);\n    for (const c of rows) {\n        if (wanted && !wanted.has(c.key)) continue;\n        if (!manual && seen.has(c.key)) {suppressed_count++; continue;}\n        chosen.push(c); routes[c.destination]=(routes[c.destination]||0)+1;\n        if (!manual) seen.set(c.key,c.ts);\n    }\n    context.set('seen',[...seen]);\n    const details={trigger:step.trigger,count:chosen.length,ready_count:chosen.filter(c=>c.ready).length,routes,suppressed_count};\n    if (manual) Object.assign(details,{delete_completed:cleanup,cleanup_supported:supportsCleanup(msg.repeatSource),setting_valid:flagValid});\n    if (manual) details.items=chosen.map(({from,new_title,destination,ready})=>({from,new_title,destination,ready}));\n    return [null,null,report('REPEAT_PREVIEW_ONLY',details)];\n}\nif (!busy || step.id!==busy.id || step.readId!==busy.readId || step.step!==busy.step) return null;\nif (step.step==='write') {\n    if (msg.error || now-busy.since>=ttl || now<busy.since) {\n        return halt(busy.cleanup && typeof msg.error?.message === 'string'\n            && msg.error.message.includes('REPEAT_ROUTED_CLEANUP_UNCONFIRMED:'));\n    }\n    const details={destination:busy.destination};\n    if (busy.mode==='auto_test') Object.assign(details,{mode:busy.mode,trigger:busy.trigger});\n    const ok=report(busy.cleanup ? 'REPEAT_HA_CONFIRMED_DELETED' : 'REPEAT_HA_CONFIRMED',details);\n    if (flagValid && busy.cleanup===cleanup && busy.mode==='auto' && mode==='auto' && (busy.rescan || busy.only.length)) {\n        if (busy.rescan) {busy.only=null;busy.rescan=false;}\n        return [readNext(busy),null,ok];\n    }\n    context.set('busy',null); return [null,null,ok];\n}\nif (step.step!=='read' || msg.error || now-busy.since>=ttl || now<busy.since) return endRun('REPEAT_READ_ERROR');\nif (!flagValid || busy.cleanup!==cleanup || context.get('halted') || mode!==busy.mode || !['test','auto_test','auto'].includes(mode)) return endRun('REPEAT_DISABLED');\nif (busy.rescan) {\n    busy.rescan=false; busy.only=null;\n    return [readNext(busy),null,null];\n}\nconst rows=candidates(msg.repeatSource);\nif (!rows) return endRun('REPEAT_UNAVAILABLE');\nif (cleanup && !supportsCleanup(msg.repeatSource)) return endRun('REPEAT_CLEANUP_UNAVAILABLE');\nconst attempted=ledger('attempted');\nif (mode==='test' || autoTest) {\n    const matches=msg.repeatSource.attributes.all_todos.filter(r=>r?.subject===TEST);\n    const triggerOK=autoTest ? (busy.trigger==='sensor' || busy.trigger==='list_change') : busy.trigger==='test';\n    if (!triggerOK || (autoTest && context.get('autoTestSubmitted'))) return endRun('REPEAT_DISABLED');\n    if (matches.length!==1 || !rows.some(c=>c.from===TEST && c.ready))\n        return endRun('TEST_NOT_READY');\n}\nconst wanted = busy.only ? new Set(busy.only) : null;\nconst selected=rows.filter(c=>c.ready && !attempted.has(c.item) && (!wanted || wanted.has(c.key))\n    && (mode==='auto' || c.from===TEST));\nif (!selected.length && busy.trigger==='minute') {context.set('busy',null);return null;}\nif (!selected.length) return endRun('REPEAT_NO_ELIGIBLE',{not_ready:rows.filter(c=>!c.ready).length});\nconst c=selected[0];\n// One attempt per function start: consume before sending, even if HA never answers.\nif (autoTest) context.set('autoTestSubmitted',true);\nbusy.only=selected.slice(1).map(c=>c.key);busy.rescan=false;busy.destination=c.destination;\nbusy.step='write';busy.since=now;\ncontext.set('busy',busy);\nattempted.set(c.item,c.ts);context.set('attempted',[...attempted]);\nconst id=busy.id, readId=busy.readId;\nsetTimeout(()=>{\n    const current=context.get('busy');\n    if (current?.id===id && current.readId===readId && current.step==='write') node.send(halt());\n},ttl);\nreturn [null,{repeatV4:{id,readId,step:'write'},routeData:{source:SOURCE,destination:c.destination,\n    item:c.item,repeat_route_token:c.token,new_title:c.new_title,...(busy.cleanup ? {delete_completed:true} : {})}},null];",
+    "outputs": 3,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "context.set('busy', null);\ncontext.set('halted', false);\ncontext.set('seen', []);\ncontext.set('attempted', []);\ncontext.set('autoTestSubmitted', false);",
+    "finalize": "",
+    "libs": [],
+    "x": 505,
+    "y": 180,
+    "wires": [
+      [
+        "dc425a8b2108e204"
+      ],
+      [
+        "dc425a8b2108e205"
+      ],
+      [
+        "dc425a8b2108e206"
+      ]
+    ],
+    "outputLabels": [
+      "Re-read Repeat",
+      "One verified request",
+      "Result"
+    ]
+  },
+  {
+    "id": "dc425a8b2108e209",
+    "type": "inject",
+    "z": "dc425a8b2108e200",
+    "name": "TEST · 只限「分流測試工作」",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "payload": "route_one_test",
+    "payloadType": "str",
+    "x": 175,
+    "y": 275,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ]
+    ]
+  },
+  {
+    "id": "dc425a8b2108e20a",
+    "type": "inject",
+    "z": "dc425a8b2108e200",
+    "name": "Minute check · auto only",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "* * * * *",
+    "once": false,
+    "onceDelay": 0.1,
+    "payload": "minute_check",
+    "payloadType": "str",
+    "x": 175,
+    "y": 345,
+    "wires": [
+      [
+        "dc425a8b2108e208"
+      ]
+    ]
+  }
+]
