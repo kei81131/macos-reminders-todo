@@ -26,6 +26,7 @@ from .protocol import (ACTIVE_PAGE_SIZE, ACTIVE_PAGE_TTL, COMMAND_MS, FRESH_MS, 
                        REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, next_occurrence_ms, occurrence_uid, repeat_completion_matches,
                        parse_due, repeat_diagnostics, route_token, route_window, seal, unseal, valid_ack, valid_id,
                        validate_active_page, validate_catalog, validate_header, validate_history, validate_lists)
+from .route_checks import RouteChecks
 
 DOMAIN = "mac_reminders_bridge"
 SIGNAL = f"{DOMAIN}_snapshot"
@@ -83,6 +84,7 @@ class Bridge:
         self.catalog = {}
         self.lists = {}
         self.repeat_diagnostics = {}
+        self.route_checks = RouteChecks(self)
         self.pending = None
         self.last_alarm_event = None
 
@@ -614,7 +616,11 @@ class Bridge:
                         confirmed = current is None and ack.get("completed_uid") == cmd["uid"]
                     else:
                         confirmed = current and current["done"]
-                    future.set_result(bool(ack["saved"] and confirmed and (cleanup or "deleted_uid" not in ack)))
+                    accepted = bool(ack["saved"] and confirmed and (cleanup or "deleted_uid" not in ack))
+                    future.set_result(accepted)
+                    if accepted and operation == "route_repeat" and (not cleanup or pending.get("deleted")):
+                        # Capture the exact ACK rows before the next snapshot can replace them.
+                        self.route_checks.schedule(cmd, pending["before"], current, target, ts)
                 elif (items is not None and not pending["sent"]
                       and (data.get("history_capable_v1") is not True or self.history_scope is not None)):
                     candidate = self._reopen_candidate(slot, cmd["uid"]) if operation == "reopen" else current
@@ -815,6 +821,7 @@ async def _async_setup_editor_options(hass, entry):
 
 async def async_setup_entry(hass, entry):
     bridge = Bridge(hass, entry)
+    entry.async_on_unload(bridge.route_checks.stop)
     wh_id = entry.data["webhook_id"]
     entry.runtime_data = bridge
     webhook.async_register(hass, DOMAIN, "Mac reminders local bridge", wh_id, bridge.handle,

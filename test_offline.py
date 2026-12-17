@@ -1379,6 +1379,172 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.route_args = (FIRST, SECOND, public['todo_id'], public['repeat_route_token'], '交表')
         return entity
 
+    async def confirmed_recheck(self, *, cleanup=True, extended=False, failure=None):
+        """Route via the encrypted test webhook, intercept only the three delayed callbacks."""
+        if extended:
+            await self.extended_setup(days=14)
+        else:
+            await self.cleanup_setup()
+        task = await (self.queue_cleanup() if cleanup else self.queue_route())
+        key = "route_repeat_cleanup_command" if cleanup else "route_repeat_command"
+        reply = (await self.sync(**self.caps, lists=self.initial))[1]
+        cmd = reply[key]
+        ack = dict(id=cmd["id"], saved=True, copied_uid=self.copy["uid"], completed_uid="9" * 64)
+        if cleanup and failure != "cleanup":
+            ack["deleted_uid"] = ack["completed_uid"]
+        self.confirmed = {FIRST: [self.after], SECOND: [self.copy]}
+        rows = self.initial if failure == "route" else self.confirmed
+        with patch.object(asyncio.get_running_loop(), "call_later", side_effect=lambda *_: Mock()) as later:
+            status, payload = await self.sync(**self.caps, ack=ack, lists=rows)
+        self.assertEqual(status, 200)
+        self.assertNotIn(key, payload)
+        if failure:
+            with self.assertRaises(HAError):
+                await task
+            later.assert_not_called()
+            self.assertFalse(self.bridge.route_checks._timers)
+            return
+        await task
+        self.assertEqual([c.args[0] for c in later.call_args_list], [15, 60, 180])
+        self.checks = {c.args[0]: c.args[1:] for c in later.call_args_list}
+        self.assertEqual(len(self.bridge.route_checks._timers), 3)
+        self.assertIsNone(self.bridge.pending)
+        name, event = self.events[-1]
+        self.assertEqual(name, "mac_reminders_bridge_repeat_check")
+        self.assertEqual(event["status"], "REPEAT_RECHECK_SCHEDULED")
+        self.assertRegex(event["ref"], r"^[a-f0-9]{12}$")
+        self.ref = event["ref"]
+
+    def check_delay(self, delay, status, **details):
+        fn, *args = self.checks[delay]
+        before = deepcopy(self.bridge.lists)
+        count = len(self.events)
+        fn(*args)
+        fn(*args)  # Duplicate callbacks must not cause duplicate events or writes.
+        self.assertEqual(len(self.events), count + 1)
+        self.assertEqual(self.events[-1], ("mac_reminders_bridge_repeat_check", {
+            "version": 1, "ref": self.ref, "delay_s": delay, "status": status, **details}))
+        self.assertEqual(before, self.bridge.lists)
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_route_check_normal_and_completed_copy_without_destination_attributes(self):
+        await self.confirmed_recheck(cleanup=False)
+        self.assertTrue(PilotTodo(self.bridge, FIRST, "R")._attr_extra_state_attributes["mac_reminders_route_recheck"])
+        self.assertNotIn("all_todos", PilotTodo(self.bridge, SECOND, "W")._attr_extra_state_attributes)
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.check_delay(15, "REPEAT_RECHECK_OK", series="next_ok", copy="active")
+        await self.sync(**self.caps, lists={FIRST: [self.after], SECOND: []})
+        await self.post_history([self.history_row("e"*64, title=self.copy["title"])], slot=SECOND)
+        self.check_delay(60, "REPEAT_RECHECK_REQUIRED", series="next_ok", copy="not_active")
+        await self.post_history([self.history_row(self.copy["uid"], completed_ms=self.counter)], slot=SECOND)
+        self.check_delay(180, "REPEAT_RECHECK_COMPLETED", series="next_ok", copy="completed")
+        self.assertFalse(self.bridge.route_checks._timers)
+
+    async def test_route_check_same_occurrence_returned_and_missing_copy_after_success(self):
+        await self.confirmed_recheck(extended=True)
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.check_delay(15, "REPEAT_RECHECK_OK", series="next_ok", copy="active")
+        # An edit to the rule and suffix does not change the series identity or original due instant.
+        old = dict(self.item, title="改名出門口", rev="8"*64, route_rule="b"*64,
+                   route_next_ms=self.item["alarm"] + 90 * 86_400_000)
+        state = {FIRST: [old], SECOND: []}
+        await self.sync(**self.caps, lists=state)
+        self.check_delay(60, "REPEAT_RECHECK_REQUIRED", series="original_returned", copy="not_active")
+        # Even a lookalike with the same title/due in both lists cannot satisfy the receipt.
+        state = {FIRST: [dict(self.after, uid="1"*64)], SECOND: [dict(self.copy, uid="2"*64)]}
+        await self.sync(**self.caps, lists=state)
+        self.check_delay(180, "REPEAT_RECHECK_REQUIRED", series="not_active", copy="not_active")
+        code, response = await self.sync(**self.caps, lists=state)
+        self.assertEqual(code, 200)
+        self.assertFalse(any(v for k, v in response.items() if k.endswith("command")))
+
+    async def test_route_check_fields_revisions_and_recovery_are_read_only(self):
+        await self.confirmed_recheck(extended=True)
+        await self.sync(**self.caps, lists={FIRST: [dict(self.after, route_rule="9"*64)],
+                                           SECOND: [dict(self.copy, title="private")]})
+        self.check_delay(15, "REPEAT_RECHECK_REQUIRED", series="next_changed", copy="changed")
+        await self.sync(**self.caps, lists={FIRST: [dict(self.after, rev="9"*64)],
+                                           SECOND: [dict(self.copy, rev="8"*64)]})
+        self.check_delay(60, "REPEAT_RECHECK_REQUIRED", series="version_changed", copy="version_changed")
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.check_delay(180, "REPEAT_RECHECK_OK", series="next_ok", copy="active")
+
+    async def test_route_check_never_reuses_ack_stale_or_incomplete_snapshot(self):
+        await self.confirmed_recheck()
+        self.check_delay(15, "REPEAT_RECHECK_UNAVAILABLE", reason="no_new_snapshot")
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.bridge.items_at -= 11
+        self.check_delay(60, "REPEAT_RECHECK_UNAVAILABLE", reason="stale_snapshot")
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.assertEqual((await self.active_page(self.active_rows(50), **self.caps))[0], 200)
+        self.check_delay(180, "REPEAT_RECHECK_UNAVAILABLE", reason="stale_snapshot")
+
+    async def test_route_check_scope_changes_and_unload(self):
+        await self.confirmed_recheck()
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.entry.options["attribute_lists"] = []
+        self.check_delay(15, "REPEAT_RECHECK_UNAVAILABLE", reason="scope_changed")
+        self.entry.options["attribute_lists"] = [FIRST]
+        await self.sync(**self.caps, sid="0"*32, lists=self.confirmed)
+        self.check_delay(60, "REPEAT_RECHECK_UNAVAILABLE", reason="scope_changed")
+        last = self.bridge.route_checks._timers[self.ref, 180]
+        self.bridge.route_checks.stop()
+        last.cancel.assert_called_once()
+        fn, *args = self.checks[180]
+        count = len(self.events)
+        fn(*args)
+        self.assertEqual(len(self.events), count)
+        self.assertFalse(self.bridge.route_checks._timers)
+
+    async def test_route_check_unconfirmed_writes_never_schedule(self):
+        for failure in ("route", "cleanup"):
+            await self.confirmed_recheck(failure=failure)
+        self.assertNotIn("mac_reminders_bridge_repeat_check", [name for name, _ in self.events])
+
+    async def test_route_check_independent_overlapping_receipts(self):
+        await self.confirmed_recheck()
+        timers = self.bridge.route_checks
+        first = self.ref
+        other = dict(self.copy, uid="5"*64)
+        timers.schedule({"slot": FIRST, "destination": SECOND}, self.item, self.after, other, self.bridge.last)
+        self.assertEqual(len(timers._timers), 6)
+        self.assertNotEqual(first, self.events[-1][1]["ref"])
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.check_delay(15, "REPEAT_RECHECK_OK", series="next_ok", copy="active")
+        self.assertEqual(len(timers._timers), 5)
+        timers.stop()
+
+    async def test_route_check_event_delivery_failure_is_not_a_route_failure(self):
+        await self.cleanup_setup()
+        task = await self.queue_cleanup()
+        cmd = (await self.sync(**self.caps))[1]["route_repeat_cleanup_command"]
+        ack = dict(id=cmd["id"], saved=True, completed_uid="9"*64, copied_uid=self.copy["uid"], deleted_uid="9"*64)
+        state = {FIRST: [self.after], SECOND: [self.copy]}
+
+        def fail_check_event(name, _data):
+            if name == "mac_reminders_bridge_repeat_check":
+                raise RuntimeError("private")
+
+        self.hass.bus.async_fire = fail_check_event
+        with self.assertLogs(app.__name__ + ".route_checks", level="WARNING") as output:
+            code, _ = await self.sync(**self.caps, lists=state, ack=ack)
+        self.assertNotIn("private", repr(output.output))
+        self.assertEqual(code, 200)
+        await task
+        self.assertEqual(len(self.bridge.route_checks._timers), 3)
+        self.assertIsNone(self.bridge.pending)
+        self.bridge.route_checks.stop()
+
+    async def test_route_check_missing_destination_and_policy_are_not_missing_items(self):
+        await self.confirmed_recheck()
+        await self.sync(**self.caps, catalog={FIRST: "Repeat"}, lists={FIRST: [self.after]})
+        self.check_delay(15, "REPEAT_RECHECK_UNAVAILABLE", reason="stale_snapshot")
+        await self.sync(**self.caps, lists=self.confirmed)
+        self.bridge.online = False
+        self.check_delay(60, "REPEAT_RECHECK_UNAVAILABLE", reason="stale_snapshot")
+        self.entry.options["policy"] = "new"
+        self.check_delay(180, "REPEAT_RECHECK_UNAVAILABLE", reason="scope_changed")
+
     async def test_extended_route_verified_cleanup_and_no_replay(self):
         for days in (2, 3, 7, 31, 59, 181, 365, 1461):
             with self.subTest(days=days):

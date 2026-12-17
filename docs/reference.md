@@ -50,6 +50,31 @@ Mac 會先記低近期完成及現有未完成項目嘅識別碼，再分流。�
 4. 確認要實際寫入先將 `REPEAT_MODE` 改做 `test`，Deploy 後只按一次 **TEST**。成功應見 `REPEAT_HA_CONFIRMED_DELETED`。喺 iPhone 顯示已完成，確認 Repeat 只少咗今次新紀錄，原系列下一期同鬧鐘保留，舊紀錄仍在，「工作」只有一個新嘅非重複「分流測試」。之後改返 `preview` 同 `false`。`auto_test` 會喺 sensor 或清單更新時，只對同名測試提交一次（每次 function 啟動計）；`auto` 會處理所有合資格項目，驗收前唔好開。
 5. `REPEAT_ROUTED_CLEANUP_UNCONFIRMED` 代表分流已核實，但刪除未核實；相同情況如果 Node-RED 無保留 HA 錯誤文字，可能只見 `REPEAT_UNCONFIRMED`。兩者都會暫停寫入。**唔好重試或重新部署去補做**，先核對 iPhone 兩張清單、完成紀錄、下一期同 Mac 日誌。
 
+### Node-RED V4.3：分流後唯讀核對
+
+**HA 整合 v0.9.0-beta.5 + 原有 Mac beta.4 即可。** 毋須重裝 Mac、重新配對、改 sensor、TT1 或開啟目的地嘅 `all_todos`。只需升級執行分流嗰部 HA。V4.2 本身唔接收新事件；舊版 HA 配 V4.3 可用第一階段 Debug，但冇延遲核對。
+
+1. 揀冇重要提醒即將到期嘅時段。先備份 HA 及匯出現有 Repeat Flow。等已送出嘅指令完成，停用舊 Repeat 寫入分頁並 Deploy，保留 TT1。唔好為咗重試而重新部署；Deploy 可能會重設 Node-RED 記憶體內嘅防重複紀錄。
+2. 更新 HA 整合並重啟 HA Core。等完整同步後，檢查來源 `todo.icloud_repeat` 有 `mac_reminders_route_recheck: true`、`all_todos`，如要清理亦要有 `mac_reminders_route_cleanup: true`。
+3. 匯入 [V4.3 JSON](../tools/node-red/icloud-reminders-node-red-repeat-v4.3.json) 一次。五個 HA 節點（sensor、list、Read Repeat、Route one occurrence、Repeat check · HA events）全部揀同一部 HA。下方新事件線只接 Debug。**先保持預設字串 `REPEAT_MODE=preview`、`REPEAT_DELETE_COMPLETED=false`**，Deploy 後按 **Preview · no write**。就算 `count: 0`，亦應見到 `recheck_supported: true`。呢項只驗證 HA 能力，未驗證事件線。手動預覽會列標題，分享前先遮住。
+4. 預覽唔會寫入，亦唔會啟動延遲核對。要實測，確認接受真實寫入後先用上節嘅**單一獨立測試項目**、`test` 同 TEST 按鈕，只按一次。保留 `false` 就唔會清理；改為 `true` 會真正刪除今次新完成紀錄。唔好用真實待辦測試，亦唔好用舊事項補跑。驗收前唔好開 `auto`。
+5. 正常會見到原本嘅 HA 確認，同埋 `REPEAT_RECHECK_SCHEDULED`（先後不定）。之後同一 `ref` 有三次 `delay_s: 15 / 60 / 180`。等足三分鐘，期間唔好重新部署。若見唔到事件，用 HA 開發者工具 → 事件，監聽 `mac_reminders_bridge_repeat_check`，再核對新節點嘅 HA 選擇、事件類型同 Debug 開關。**唔好為搵 Debug 而重按 TEST。**
+
+| Debug | 點睇 |
+| --- | --- |
+| `REPEAT_ALREADY_ATTEMPTED` | 同一個到期實例喺今次 Function 運行期間已嘗試過，**唔代表成功**。 |
+| `REPEAT_ITEM_CHANGED` | 清單觸發同重新讀取時，同一 ID 嘅候選版本或可用性唔一致。 |
+| `REPEAT_UNSUPPORTED_RULE` / `REPEAT_NOT_READY` | 睇 `reasons`：例如不支援規則、結束條件、鬧鐘、權限、欠分流代碼。冇診斷唔等於規則唔支援。 |
+| `REPEAT_ITEM_NOT_IN_WINDOW` / `REPEAT_NO_ELIGIBLE` | 觸發時嘅候選已唔喺重讀後嘅合資格集合，或者冇可處理項目。冇鬧鐘、過期、重複 ID 等仍由原有篩選排除。 |
+| `REPEAT_RECHECK_OK` | 該次同步中原系列下一期、副本 ID 同核對欄位仍吻合。 |
+| `REPEAT_RECHECK_COMPLETED` | 下一期正常，副本 ID 喺較新嘅目的地完成紀錄搵到。 |
+| `REPEAT_RECHECK_REQUIRED` | 去 Apple 提醒事項核對，唔好重試。例如 `series: original_returned` 係同一系列回到原到期時間；`copy: not_active` 只代表搵唔到原未完成副本，可能已完成、改 ID、移走或刪除，唔等於證實被刪。 |
+| `REPEAT_RECHECK_UNAVAILABLE` | 冇更新、資料過時、分頁未收齊、授權或連線變動等，唔可以據此判斷副本消失。 |
+
+**核對範圍。** HA 只喺已驗證分流成功（如要求清理，亦須確認清理成功）後，按 HA 收到確認嘅時間計時。核對使用 Mac 已主動送達、比確認更新且唔超過 10 秒嘅完整同步資料；唔會額外掃描 Mac。用原系列及副本嘅內部 ID 比對到期時間、鬧鐘、標題、重複狀態、可用嘅重複規則及版本。只改版本會標為 `version_changed`；欄位改動係 `next_changed` 或 `changed`。正常人手編輯同同步更新都有機會觸發，唔代表已知改動來自邊部裝置。完成紀錄延遲時，可能先見 `not_active`，之後先確認完成。
+
+**限制。** 只核對新分流，唔追溯舊紀錄。HA 在記憶體短暫保留兩項基準，重載或重啟會取消餘下計時。事件只有隨機短代號、時間差及預定義結果，唔含標題、UID、token 或備註；HA 可能記錄事件。核對唔代表 iCloud 或 iPhone 直接確認，亦唔會暫停原有正常分流、重試、補建、刪除或回復任何提醒。要回退，停用 V4.3，還原 HA 備份及原先唯一寫入嘅 Flow；唔會撤銷已完成嘅 iCloud 操作。
+
 ## all_todos
 
 去整合設定 → **To-do list attributes**，勾選已同步清單再提交。每張清單預設關閉；取消勾選可即時關閉，唔影響同步或寫入權限。取消同步後再揀返同一張清單，亦要重新開啟。如果由 v0.7.0 升級、只想用 `all_todos`，只需更新 HA 整合並重啟 HA Core；如要使用搬移兼改名，Mac Bridge 亦要支援，詳見發佈說明。
