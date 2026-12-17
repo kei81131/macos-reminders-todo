@@ -24,7 +24,7 @@ from homeassistant.helpers.event import async_track_time_interval
 
 from .protocol import (ACTIVE_PAGE_SIZE, ACTIVE_PAGE_TTL, COMMAND_MS, FRESH_MS, HISTORY_DAYS_MS, HISTORY_TTL, MAX_BOX, MAX_ITEMS, PAIR,
                        REQUEST, RESPONSE, REQ_ID, derive_key, edit_matches, next_occurrence_ms, occurrence_uid, repeat_completion_matches,
-                       parse_due, route_token, route_window, seal, unseal, valid_ack, valid_id,
+                       parse_due, repeat_diagnostics, route_token, route_window, seal, unseal, valid_ack, valid_id,
                        validate_active_page, validate_catalog, validate_header, validate_history, validate_lists)
 
 DOMAIN = "mac_reminders_bridge"
@@ -82,6 +82,7 @@ class Bridge:
         self.history_revision = 0
         self.catalog = {}
         self.lists = {}
+        self.repeat_diagnostics = {}
         self.pending = None
         self.last_alarm_event = None
 
@@ -526,8 +527,17 @@ class Bridge:
         command = edit_command = move_command = move_rename_command = reopen_command = repeat_command = None
         changed = False
         if items is not None:
+            # Split metadata only after the final page. It must never affect write preconditions.
+            diagnostics = {}
+            exposed = self.attribute_lists if self.route_repeat_v1 else frozenset()
+            for slot, rows in items.items():
+                for row in rows:
+                    raw = row.pop("repeat_diagnostics", None)
+                    if slot in exposed and (fields := repeat_diagnostics(row, raw)):
+                        diagnostics[slot, row["uid"]] = fields
             latest = {slot: {row["uid"]: row for row in rows} for slot, rows in items.items()}
-            changed = self.items_at is None or latest != self.lists
+            changed = self.items_at is None or latest != self.lists or diagnostics != self.repeat_diagnostics
+            self.repeat_diagnostics = diagnostics
             self.items_at, self.lists = self.received, latest
             if self.history:
                 active = {uid for rows in latest.values() for uid in rows}
@@ -645,6 +655,9 @@ class Bridge:
                  "history_v1": True, "active_paging_v1": True, "command": command, "edit_command": edit_command,
                  "move_command": move_command, "move_rename_command": move_rename_command,
                  "reopen_command": reopen_command, "repeat_command": repeat_command}
+        # Use positions in this same reply, not another ten hashes (Mac reply limit: 4096 bytes).
+        if diagnostic_lists := self.attribute_lists.intersection(selected):
+            reply["diagnostic_indices_v1"] = [i for i, slot in enumerate(reply["selection"]) if slot in diagnostic_lists]
         if route_repeat_command is not None:
             # Older decoders ignore the entire cleanup command, not just its flag.
             key = "route_repeat_cleanup_command" if route_repeat_command.get("delete_completed") else "route_repeat_command"

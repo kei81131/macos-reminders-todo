@@ -16,14 +16,14 @@
 - 原生編輯唔支援新增、刪除、改重複規則；原生「清除已完成」亦唔會刪除 iCloud 提醒。改期同勾完成要分開儲存，日期時間按 HA 瀏覽器時區顯示。
 - 寫回約 10 秒過期，Mac 離線時唔會留待下次啟動先寫。見到逾時或未確認，先核對 Apple 提醒事項，唔好即刻重試；已送出並成功儲存嘅修改唔會因之後撤銷授權而回退。
 
-## 重複提醒分流（v0.9.0-beta.3）
+## 重複提醒分流（v0.9.0-beta.3 起）
 
 管理員動作 `mac_reminders_bridge.route_repeat` 要同時更新 HA 整合及 Mac Bridge。如果已有 `auto` 流程，更新後符合新規則嘅項目亦會自動分流。**請先將 Repeat V4.2 嘅 `REPEAT_MODE` 設為 `preview` 並 Deploy**，毋須重新匯入 V4.2。只用一部 HA 寫入；舊 Mac 唔會收到普通完成或搬移指令作替代。
 
 - `source`、`destination`：同一個整合內兩張不同、已同步、可移動嘅清單。來源要開 `all_todos` 同允許完成；目的地要允許編輯。兩張清單喺 Mac 都要可寫。
 - `item`、`repeat_route_token`：同一筆 `all_todos` 嘅 `todo_id` 同 `repeat_route_token`。每次讀最新值，唔好用標題當 ID。`new_title` 只可保留原標題或移除字尾，唔可以清空。
 - 每日一次維持原有條件。新增每隔幾日、每週（可指定多日，例如一、三、五）、每隔幾週單一日子、每月指定一日、每隔幾個月（包括半年）、每年指定月日。以原排程時區計算，無該日嘅月份會跳過，例如 1 月 31 日每月重複，下一期係 3 月 31 日。只限無結束日期、單一規則、有到期日期及時間。普通勾完成仍只支援每日一次嘅重複提醒。
-- 所有分流都要有且只有一個未響、非地點嘅絕對顯示鬧鐘。新增規則要求鬧鐘等於到期時間。只有日期、有提早通知、每隔幾週指定多日、第幾個星期幾、複雜篩選或有結束條件都唔會取得新版分流代碼。唔會自動填時間或重寫規則。
+- 所有分流都要有且只有一個未響、非地點嘅絕對顯示鬧鐘。新增規則要求鬧鐘等於到期時間。每日一次可以用單一提早嘅絕對鬧鐘。只有日期、每隔幾週指定多日、第幾個星期幾、複雜篩選或有結束條件都唔會取得新版分流代碼。唔會自動填時間或重寫規則。
 - 按鬧鐘而唔係到期日判斷：由而家至本分鐘開始加 11 分鐘之前（包括第 10 分鐘，已響嘅除外）。
 - Mac 先建立一項**非重複**副本，只帶標題、到期日期時間同鬧鐘；唔會將原項嘅備註、優先度、附件或重複規則複製去另一清單。重新讀取兩張清單，核對新 UID、欄位同原項版本，先完成原項今次嗰期，再核對完成紀錄及下一期。原標題連後綴同重複規則保留。成功代表 Mac 本機及 HA 已核對，唔係 iCloud 伺服器或 iPhone 已確認。
 - 一般分流要儲存兩次，**唔係原子操作**。副本可能已建立但原項仍未完成。任何錯誤都先檢查兩張清單、完成紀錄同下一期，唔好重試或自動刪除。目的地已有相同標題、到期日及鬧鐘嘅未完成項會拒絕分流。Mac 會喺 Bridge 私有資料夾 `repeat-claims-v1.json` 保存每期嘗試過嘅雜湊及過期時間（開始嘗試或到期時間取較後者，再加兩日；下次預留時清走過期記錄）。同一部 Mac 重啟或轉 HA 都唔會自動補寫；呢個保護唔涵蓋兩部不同嘅 Mac。
@@ -72,6 +72,50 @@ Mac 會先記低近期完成及現有未完成項目嘅識別碼，再分流。�
 ```
 
 **私隱**：有權讀取該實體嘅人同自動化都可以見到以上資料。整合已將 `all_todos` 設為 HA Recorder 唔記錄嘅屬性，但唔會阻止其他插件、Node-RED Debug 或自動化追蹤自行保留資料。大型清單會增加即時狀態傳輸量，只開啟有需要嘅清單。
+
+### Repeat diagnostics
+
+由 `v0.9.0-beta.4` 起，HA 整合同 Mac Bridge **兩邊都更新**後，已開 `all_todos` 嘅清單會喺下一次完整同步後多五個唯讀欄位。每部 HA 各自選擇清單，毋須額外配對。舊版或診斷資料無效時，新欄位會缺席，**唔代表唔支援分流**。唔會因此改動提醒、重複排程、分流代碼或權限。
+
+```yaml
+repeat_frequency: weekly
+repeat_interval: 1
+repeat_days: [monday, wednesday, friday]
+repeat_route_supported: true
+repeat_route_reason: null
+```
+
+- `repeat_frequency` 係 `daily`、`weekly`、`monthly` 或 `yearly`；`repeat_interval` 係隔幾個單位，例如每半年係 `monthly` 配 `6`。非重複或無法分辨單一規則時兩者為 `null`。
+- `repeat_days` 只列每週規則嘅日子，星期一至日排序；無指定星期幾就按原排程時區嘅到期日推算。其他規則或無法推算用 `[]`。
+- `repeat_route_supported` 只反映該項本身嘅分流條件，**唔係即時可執行狀態**。`true` 仍要核對時段、兩張清單嘅權限、最新代碼同有冇重複副本；唔會補做已響嘅提醒。普通勾完成係另一項功能。
+- `repeat_route_reason` 支援時係 `null`，否則列出一個主要原因。`repeat_route_token` 仍按原有規則產生；即使有代碼，Mac 亦會喺寫入前再核對原標題同鬧鐘等條件。
+
+| 原因 | 檢查位置 |
+| --- | --- |
+| `NON_RECURRING` | 普通提醒，唔係重複系列。 |
+| `NO_DUE_DATE` / `NO_DUE_TIME` | 未設到期日，或只有日期冇時間。 |
+| `NO_ALARM` / `MULTIPLE_ALARMS` | 冇鬧鐘，或多過一個鬧鐘。 |
+| `LOCATION_ALARM` / `RELATIVE_ALARM` / `UNSUPPORTED_ALARM` | 地點、相對時間或非顯示型鬧鐘。 |
+| `EARLY_ALARM` / `LATE_ALARM` | 該規則要求鬧鐘等於到期時間，但實際較早或較遲。 |
+| `RECURRENCE_END` / `UNSUPPORTED_RULE` | 有結束日期／次數，或無法安全推算下一期，例如多重規則。 |
+| `TITLE_TOO_LONG` | 原標題超過 180 個 Unicode 碼點，HA 顯示嘅只係開頭部分。 |
+
+**唯讀驗收**：喺 HA 開 **Developer Tools → Template** 貼以下範例。只顯示統計，唔會公開標題、ID 或分流代碼。已過期項目亦計入，唔係即將到期數量。
+
+```jinja
+{% set items = state_attr('todo.icloud_repeat', 'all_todos') %}
+{% if not has_value('todo.icloud_repeat') or items is none %}
+  清單未就緒或未開啟 all_todos
+{% else %}
+  未完成：{{ items | count }}
+  具備分流代碼：{{ items | selectattr('repeat_route_token', 'defined') | list | count }}
+  支援：{{ items | selectattr('repeat_route_supported', 'defined') | selectattr('repeat_route_supported') | list | count }}
+  未收到診斷：{{ items | rejectattr('repeat_route_supported', 'defined') | list | count }}
+  {% for item in items if item.repeat_route_reason is defined and item.repeat_route_reason %}
+    第 {{ loop.index }} 個異常：{{ item.repeat_route_reason }}
+  {% endfor %}
+{% endif %}
+```
 
 ## 私隱同網絡
 

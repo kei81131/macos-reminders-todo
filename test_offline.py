@@ -1673,6 +1673,168 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bridge.attribute_lists)
         self.assertEqual((await flow.async_step_attributes())["reason"], "no_synced_lists")
 
+    def public_rows(self, slot=FIRST):
+        return PilotTodo(self.bridge, slot, "Test")._attr_extra_state_attributes.get("all_todos")
+
+    async def test_diagnostics_weekly_interval_and_legacy_fallback(self):
+        await self.extended_setup()
+        previous = self.public_rows()[0]
+        self.assertNotIn("repeat_route_supported", previous)
+        week = dict(frequency="weekly", interval=1, days=["monday", "wednesday", "friday"])
+        for raw in (week, dict(frequency="monthly", interval=6, days=[]), dict(frequency="yearly", interval=1, days=[])):
+            row = dict(self.item, repeat_diagnostics=raw)
+            with patch.object(app, "async_dispatcher_send") as dispatch:
+                status, reply = await self.sync(**self.caps, lists={FIRST: [row], SECOND: []})
+                self.assertEqual(status, 200)
+                self.assertEqual(reply["diagnostic_indices_v1"], [0])
+                dispatch.assert_called_once_with(self.hass, app.SIGNAL)
+            self.assertEqual(self.public_rows()[0], dict(previous, repeat_frequency=raw["frequency"],
+                repeat_interval=raw["interval"], repeat_days=raw["days"], repeat_route_supported=True,
+                repeat_route_reason=None))
+            self.assertEqual(self.bridge.lists[FIRST][UID], self.item)
+        await self.sync(**self.caps)  # Older Mac has no optional metadata.
+        self.assertEqual(self.public_rows(), [previous])
+        self.assertEqual(self.bridge.repeat_diagnostics, {})
+
+    async def test_diagnostics_opt_in_per_list_and_no_capability(self):
+        await self.route_setup()
+        data = dict(frequency="daily", interval=1, days=[], notes="private", repeat_route_token="spoof")
+        row = dict(self.item, repeat_diagnostics=data)
+        lists = {FIRST: [row], SECOND: [dict(row, uid="3" * 64)]}
+        self.entry.options[app.OPT_ATTRIBUTE_LISTS] = [FIRST, THIRD]
+        reply = (await self.sync(**self.caps, lists=lists))[1]
+        self.assertEqual(reply["diagnostic_indices_v1"], [0])
+        self.assertIsNone(self.public_rows(SECOND))
+        self.assertEqual(set(self.bridge.repeat_diagnostics), {(FIRST, UID)})
+        public = self.public_rows()[0]
+        self.assertIs(public["repeat_route_supported"], True)  # Single early daily alarm.
+        self.assertNotIn("private", json.dumps(public))
+        self.assertEqual(public["repeat_route_token"], self.route_args[3])
+        self.entry.options[app.OPT_ATTRIBUTE_LISTS] = []
+        reply = (await self.sync(**self.caps, lists=lists))[1]
+        self.assertNotIn("diagnostic_indices_v1", reply)
+        self.assertIsNone(self.public_rows())
+        self.assertEqual(self.bridge.repeat_diagnostics, {})
+        self.entry.options[app.OPT_ATTRIBUTE_LISTS] = [FIRST]
+        await self.sync(lists=lists)
+        self.assertNotIn("repeat_frequency", self.public_rows()[0])
+        self.assertNotIn("repeat_route_token", self.public_rows()[0])
+
+    async def test_diagnostic_indices_follow_selection_and_fit_mac_reply_with_full_edit(self):
+        self.setup_ready()
+        slots = [f"{i:064x}" for i in reversed(range(10))]
+        self.catalog = {k: "Test" for k in slots}
+        self.entry.options.update(names=self.catalog, edit=slots, attribute_lists=[slots[0], slots[4]], policy="0" * 32)
+        data = dict(policy="0" * 32, edit_v1=True, route_repeat_v1=True, history_v1=True, active_paging_v1=True,
+                    lists={slot: [self.item] if slot == slots[0] else [] for slot in slots})
+        reply = (await self.sync(**data))[1]
+        self.assertEqual([reply["selection"][i] for i in reply["diagnostic_indices_v1"]], [slots[4], slots[0]])
+        self.entry.options[app.OPT_ATTRIBUTE_LISTS] = slots
+        # JSON control escapes are larger than four-byte Unicode scalars.
+        changes = {"title": "\x01" * 179 + "a", "due": "2030-03-09T12:00:00Z"}
+        task = asyncio.create_task(self.bridge.edit(slots[0], UID, changes))
+        await asyncio.sleep(0)
+        reply = (await self.sync(**data))[1]
+        cmd = reply["edit_command"]
+        self.assertEqual(cmd["changes"], changes)
+        self.assertEqual(reply["diagnostic_indices_v1"], list(range(10)))
+        self.assertLessEqual(len(seal(KEY, app.RESPONSE, dict(reply, active_page_accepted=True))), 4096)
+        await self.sync(**data, ack=dict(id=cmd["id"], saved=False))
+        with self.assertRaises(HAError):
+            await task
+
+    async def test_diagnostics_blockers_do_not_create_tokens(self):
+        await self.route_setup()
+        reasons = ["NO_DUE_DATE", "NO_DUE_TIME", "NO_ALARM", "MULTIPLE_ALARMS", "LOCATION_ALARM",
+                   "RELATIVE_ALARM", "EARLY_ALARM", "LATE_ALARM", "UNSUPPORTED_ALARM", "RECURRENCE_END",
+                   "TITLE_TOO_LONG", "UNSUPPORTED_RULE", "NON_RECURRING"]
+        rows = self.active_rows(len(reasons))
+        for row, reason in zip(rows, reasons):
+            row.pop("repeat_next_ms")
+            row["recurring"] = reason != "NON_RECURRING"
+            raw = dict(days=[], reason=reason)
+            if reason not in ("NON_RECURRING", "UNSUPPORTED_RULE"):
+                raw.update(frequency="weekly", interval=1, days=["monday"])
+            row["repeat_diagnostics"] = raw
+        self.assertEqual((await self.sync(**self.caps, lists={FIRST: rows, SECOND: []}))[0], 200)
+        public = self.public_rows()
+        self.assertEqual([r["repeat_route_reason"] for r in public], reasons)
+        self.assertTrue(all(r["repeat_route_supported"] is False and "repeat_route_token" not in r for r in public))
+        self.assertIsNone(public[-1]["repeat_frequency"])
+        self.assertIsNone(public[-1]["repeat_interval"])
+        self.assertEqual(public[-1]["repeat_days"], [])
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_malformed_diagnostics_cannot_grant_support_or_stop_sync(self):
+        await self.route_setup()
+        expected = self.public_rows()[0]
+        ok = dict(frequency="daily", interval=1, days=[])
+        for invalid in (None, [], {}, dict(ok, interval=True), dict(ok, interval=-1), dict(ok, days=[{}]),
+                        dict(ok, reason=[]), dict(ok, reason="private"), dict(ok, frequency={}),
+                        dict(ok, reason="NON_RECURRING"), dict(ok, days=["monday"]),
+                        dict(ok, frequency="weekly", days=["monday", "monday"]), dict(ok, frequency="monthly")):
+            with self.subTest(invalid=invalid):
+                row = dict(self.item, repeat_diagnostics=invalid)
+                self.assertEqual((await self.sync(**self.caps, lists={FIRST: [row], SECOND: []}))[0], 200)
+                self.assertEqual(self.public_rows(), [expected])
+        row = dict(self.item, repeat_diagnostics=ok)
+        row.pop("repeat_next_ms")
+        await self.sync(**self.caps, lists={FIRST: [row], SECOND: []})
+        self.assertNotIn("repeat_route_supported", self.public_rows()[0])
+        self.assertNotIn("repeat_route_token", self.public_rows()[0])
+        with self.assertRaises(HAError):
+            await self.bridge.route_repeat(*self.route_args)
+
+    async def test_diagnostics_publish_atomically_across_pages_and_expire(self):
+        await self.route_setup()
+        previous = self.public_rows()
+        rows = self.active_rows(107)
+        for row in rows:
+            row.pop("repeat_next_ms")
+            row["repeat_diagnostics"] = dict(frequency="daily", interval=1, days=[], reason="NO_ALARM")
+        for offset in (0, 50):
+            reply = (await self.active_page(rows[offset:offset+50], offset=offset, **self.caps))[1]
+            self.assertTrue(reply["active_page_accepted"])
+            self.assertEqual(self.public_rows(), previous)
+        await self.active_page(rows[100:], offset=100, last=True, **self.caps)
+        self.assertEqual(len(self.public_rows()), 107)
+        self.assertTrue(all(r["repeat_route_reason"] == "NO_ALARM" for r in self.public_rows()))
+        with patch.object(app.time, "monotonic", return_value=self.bridge.received + 30):
+            self.bridge.refresh_availability()
+        self.assertIsNone(self.public_rows())
+        await self.sync(**self.caps, catalog={SECOND: "Other"}, lists={SECOND: []})
+        self.assertFalse(self.bridge.repeat_diagnostics)
+
+    async def test_diagnostics_independent_of_window_and_permissions(self):
+        await self.route_setup()
+        self.item["repeat_diagnostics"] = dict(frequency="daily", interval=1, days=[])
+        self.entry.options["write"] = []
+        await self.sync(**self.caps)
+        self.assertTrue(self.public_rows()[0]["repeat_route_supported"])
+        with self.assertRaises(HAError):
+            await self.bridge.route_repeat(*self.route_args)
+        self.entry.options["write"] = [FIRST]
+        self.item["alarm"] = app.now_ms() - 5000
+        await self.sync(**self.caps)
+        public = self.public_rows()[0]
+        self.assertTrue(public["repeat_route_supported"])
+        with self.assertRaises(HAError):
+            await self.bridge.route_repeat(FIRST, SECOND, public["todo_id"], public["repeat_route_token"], "交表")
+        self.assertIsNone(self.bridge.pending)
+
+    async def test_diagnostic_arrival_does_not_invalidate_pending_route(self):
+        await self.route_setup()
+        task = await self.queue_route()
+        self.item["repeat_diagnostics"] = dict(frequency="daily", interval=1, days=[])
+        reply = (await self.sync(**self.caps))[1]
+        cmd = reply["route_repeat_command"]
+        self.assertNotIn("repeat_diagnostics", cmd)
+        self.assertEqual(cmd["rev"], self.item["rev"])
+        ack = dict(id=cmd["id"], saved=True, completed_uid="9" * 64, copied_uid=self.copy["uid"])
+        await self.sync(**self.caps, lists={FIRST: [self.after], SECOND: [self.copy]}, ack=ack)
+        await task
+        self.assertNotIn("repeat_frequency", self.public_rows()[0])
+
     async def test_all_todos_allowlist_and_alarm_is_independent_from_due(self):
         self.setup_ready()
         self.entry.options[app.OPT_ATTRIBUTE_LISTS] = [FIRST]

@@ -43,7 +43,7 @@ https://github.com/kei81131/macos-reminders-todo
 - **HA To-do lists**：按圓圈勾完成；可編輯提醒事項嘅標題、日期同時間。
 - **iCloud Reminders 側欄**：預設關閉。可以在 Setting **iCloud Reminders sidebar** 打開；可以睇最近 30 日完成紀錄，亦可喺編輯視窗移動合資格提醒。
 - **原生 To-do 完成紀錄**：喺整合設定開啟 **Completed reminders in To-do lists**；同側欄開關獨立，預設關閉。
-- **自動化用嘅 `all_todos`**：喺 **To-do list attributes** 逐張清單開啟，預設關閉。只列未完成事項，詳見[欄位同私隱說明](docs/reference.md#all_todos)。
+- **自動化用嘅 `all_todos`**：喺 **To-do list attributes** 逐張清單開啟，預設關閉。只列未完成事項；兩邊更新至 beta.4 後，可查看重複規則同[未能分流嘅原因](docs/reference.md#repeat-diagnostics)。詳見[欄位同私隱說明](docs/reference.md#all_todos)。
 - **重複提醒分流（測試版）**：支援每日、每隔幾日、每週指定日子、每月、每半年同每年。已有自動流程請先切換至 `preview` 再更新。可選擇只刪除 `Repeat` 今次分流新產生嘅完成紀錄，預設保留。[限制同 Node-RED 驗收步驟](docs/reference.md#repeat-cleanup)。
 
 ## 詳細指南

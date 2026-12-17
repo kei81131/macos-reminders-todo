@@ -100,6 +100,42 @@ def route_token(row):
     return sha256(f"route-v1:{occurrence_uid(row)}:{row['rev']}:{row['alarm']}".encode()).hexdigest()
 
 
+_REPEAT_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_REPEAT_REASONS = frozenset({
+    "NON_RECURRING", "NO_DUE_DATE", "NO_DUE_TIME", "RECURRENCE_END", "NO_ALARM",
+    "MULTIPLE_ALARMS", "LOCATION_ALARM", "RELATIVE_ALARM", "UNSUPPORTED_ALARM",
+    "EARLY_ALARM", "LATE_ALARM", "UNSUPPORTED_RULE", "TITLE_TOO_LONG",
+})
+
+
+def repeat_diagnostics(row, raw):
+    """Allowlist optional snapshot metadata. Missing/invalid is unknown, not a denial."""
+    if not isinstance(raw, dict) or row["done"]:
+        return None
+    frequency, interval = raw.get("frequency"), raw.get("interval")
+    days, reason = raw.get("days"), raw.get("reason")
+    if (reason is not None and (not isinstance(reason, str) or reason not in _REPEAT_REASONS)
+        or (reason == "NON_RECURRING") != (not row["recurring"])
+        or not isinstance(days, list) or len(days) > 7
+        or any(day not in _REPEAT_DAYS for day in days) or len(set(days)) != len(days)
+        or (days and frequency != "weekly")):
+        return None
+    if frequency is None:
+        if reason not in ("NON_RECURRING", "UNSUPPORTED_RULE") or interval is not None:
+            return None
+    elif (not row["recurring"] or frequency not in ("daily", "weekly", "monthly", "yearly")
+          or type(interval) is not int or not 1 <= interval <= 2_147_483_647):
+        return None
+    if reason is None:
+        # Success needs independent occurrence metadata, not a claim in the diagnostic payload.
+        if (route_token(row) is None or interval > 999
+            or (frequency == "daily" and interval == 1) != ("repeat_next_ms" in row)
+            or (frequency == "weekly" and (not days or (interval > 1 and len(days) > 1)))):
+            return None
+    return {"repeat_frequency": frequency, "repeat_interval": interval, "repeat_days": list(days),
+            "repeat_route_supported": reason is None, "repeat_route_reason": reason}
+
+
 def route_window(alarm, now):
     # Same minute-aligned window as the count sensors; never duplicate a fired alarm.
     return type(alarm) is int and now < alarm < (now // 60_000 + 11) * 60_000

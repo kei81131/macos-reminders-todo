@@ -72,6 +72,7 @@ private struct Row: Encodable {
     // Older HA builds ignore these and cannot issue extended routes or manual completions.
     var route_next_ms: Int64? = nil
     var route_rule: String? = nil
+    var repeat_diagnostics: RepeatDiagnostics? = nil
 }
 private struct Ack: Encodable {
     let id: String; let saved: Bool; let moved_uid: String?; let completed_uid: String?; let copied_uid: String?
@@ -248,6 +249,13 @@ private struct ReopenCommand: Decodable {
     }
 }
 private struct Reply: Decodable {
+    let diagnostic_indices_v1: [Int]?
+    // Positions refer only to this authenticated reply, before selection becomes an unordered Set.
+    var diagnosticLists: Set<String> {
+        guard let ids = selection, let indices = diagnostic_indices_v1,
+              indices.count <= ids.count, indices.allSatisfy({ ids.indices.contains($0) }) else { return [] }
+        return Set(indices.map { ids[$0] })
+    }
     let active_paging_v1: Bool?
     let active_page_accepted: Bool?
     let reopen_command: ReopenCommand?
@@ -368,6 +376,58 @@ private struct RepeatSchedule {
     }
 }
 
+// Snapshot-only explanation. Never authorizes a write or participates in a revision.
+private struct RepeatDiagnostics: Encodable {
+    var frequency: String?
+    var interval: Int?
+    var days: [String] = []
+    var reason: String?
+
+    init(recurring: Bool, rules: [EKRecurrenceRule]?, components: DateComponents?,
+         alarms: [EKAlarm], schedule: RepeatSchedule?, titleTooLong: Bool) {
+        guard recurring else { reason = "NON_RECURRING"; return }
+        guard let rules = rules, rules.count == 1, let rule = rules.first else {
+            reason = "UNSUPPORTED_RULE"; return
+        }
+        interval = rule.interval
+        switch rule.frequency {
+        case .daily: frequency = "daily"
+        case .weekly: frequency = "weekly"
+        case .monthly: frequency = "monthly"
+        case .yearly: frequency = "yearly"
+        @unknown default: reason = "UNSUPPORTED_RULE"; return
+        }
+        var cal = components?.calendar ?? Calendar(identifier: .gregorian)
+        cal.timeZone = components?.timeZone ?? .current
+        if rule.frequency == .weekly {
+            var selected = Set((rule.daysOfTheWeek ?? []).map { $0.dayOfTheWeek.rawValue })
+            if selected.isEmpty, let parts = components, parts.year != nil, parts.month != nil,
+               parts.day != nil, parts.isValidDate(in: cal), let date = cal.date(from: parts) {
+                selected.insert(cal.component(.weekday, from: date))
+            }
+            let names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+            days = zip([2, 3, 4, 5, 6, 7, 1], names).compactMap { selected.contains($0.0) ? $0.1 : nil }
+        }
+        guard let parts = components, parts.year != nil, parts.month != nil, parts.day != nil else {
+            reason = "NO_DUE_DATE"; return
+        }
+        guard parts.hour != nil, parts.minute != nil else { reason = "NO_DUE_TIME"; return }
+        guard rule.recurrenceEnd == nil else { reason = "RECURRENCE_END"; return }
+        guard let alarm = alarms.first else { reason = "NO_ALARM"; return }
+        guard alarms.count == 1 else { reason = "MULTIPLE_ALARMS"; return }
+        guard alarm.structuredLocation == nil, alarm.proximity == .none else { reason = "LOCATION_ALARM"; return }
+        guard let instant = alarm.absoluteDate else { reason = "RELATIVE_ALARM"; return }
+        guard alarm.type == .display else { reason = "UNSUPPORTED_ALARM"; return }
+        // Only explain offsets rejected by the extended rules. Daily-once allows an offset.
+        if schedule == nil {
+            if !(rule.frequency == .daily && rule.interval == 1), parts.isValidDate(in: cal),
+               let due = cal.date(from: parts), due != instant {
+                reason = instant < due ? "EARLY_ALARM" : "LATE_ALARM"
+            } else { reason = "UNSUPPORTED_RULE" }
+        } else if titleTooLong { reason = "TITLE_TOO_LONG" }
+    }
+}
+
 private struct MoveSchedule: Equatable {
     enum Alarm: Equatable { case absolute(Date), relative(TimeInterval) }
     let due: DateComponents?
@@ -444,6 +504,7 @@ private final class Pilot {
     private var selected = Set<String>()
     private var policy: String?
     private var activePaging = false
+    private var diagnosticLists = Set<String>()
     private var activeSentAt: Int64 = 0
     private var historyMode = false
     private var historyReady = false
@@ -512,7 +573,7 @@ private final class Pilot {
 
     private var repeatAttempts: [String: TimeInterval] = [:]
 
-    private func row(_ item: EKReminder) -> Row {
+    private func row(_ item: EKReminder, diagnostics: Bool = false) -> Row {
         let uid = hash(item.calendarItemIdentifier)
         let title = (item.title ?? "").unicodeScalars.prefix(180).map { String($0) }.joined()
         let revision = hash("\(uid)|\(item.calendar.calendarIdentifier)|\(item.isCompleted)|\(item.lastModifiedDate?.timeIntervalSinceReferenceDate ?? 0)")
@@ -524,11 +585,17 @@ private final class Pilot {
             provenance += [s.daily ? "daily" : s.ruleKey, s.zone.identifier, String(ms(s.next)), String(describing: s.alarm)]
         }
         let version = hash(provenance.joined(separator: "|"))
-        return Row(uid: uid, rev: version, title: title, done: item.isCompleted,
+        var result = Row(uid: uid, rev: version, title: title, done: item.isCompleted,
                    recurring: item.hasRecurrenceRules, due: date, alarm: alarm.map { ms($0) },
                    repeat_next_ms: schedule.flatMap { $0.daily ? ms($0.next) : nil },
                    route_next_ms: schedule.flatMap { $0.daily ? nil : ms($0.next) },
                    route_rule: schedule.flatMap { $0.daily ? nil : hash($0.ruleKey) })
+        if diagnostics && !result.done {
+            result.repeat_diagnostics = RepeatDiagnostics(recurring: result.recurring, rules: item.recurrenceRules,
+                components: item.dueDateComponents, alarms: item.alarms ?? [], schedule: schedule,
+                titleTooLong: (item.title ?? "").unicodeScalars.count > 180)
+        }
+        return result
     }
 
     private func fetch(_ lists: [EKCalendar], completedNear date: Date? = nil, through end: Date? = nil,
@@ -596,7 +663,10 @@ private final class Pilot {
             }
             var snapshot: [String: [Row]] = [:]
             for (key, list) in chosen {
-                snapshot[key] = items.filter { $0.calendar.calendarIdentifier == list.calendarIdentifier }.map { self.row($0) }
+                let diagnostics = self.diagnosticLists.contains(key)
+                snapshot[key] = items.filter { $0.calendar.calendarIdentifier == list.calendarIdentifier }.map {
+                    self.row($0, diagnostics: diagnostics)
+                }
             }
             guard self.activePaging || snapshot.values.allSatisfy({ $0.count <= 100 }) else {
                 self.log("WAITING: A selected list exceeds the legacy 100-item limit; update HA to enable active paging.")
@@ -674,6 +744,7 @@ private final class Pilot {
                 let changed = self.selected != Set(listIDs) || self.policy != newPolicy || sentMode != newMode
                 self.selected = Set(listIDs); self.policy = newPolicy; self.historyMode = newMode
                 self.activePaging = newMode && reply.active_paging_v1 == true
+                self.diagnosticLists = self.activePaging ? reply.diagnosticLists : []
                 self.historyReady = !changed && newMode
                 if changed { self.historyDirty = true }
                 self.log(lists == nil && !listIDs.isEmpty ? "SYNCED: catalog only; waiting for a valid item snapshot." : "SYNCED: HA acknowledged the bridge.")
@@ -1378,6 +1449,71 @@ if args.count == 2 && args[1] == "--self-test" {
     }
     let mwf: [EKWeekday] = [.monday, .wednesday, .friday]
     let wed = "2026-12-16T08:00:00Z", fri = "2026-12-18T08:00:00Z", mon = "2026-12-21T08:00:00Z"
+    // Synthetic inputs only: no EventKit store, pairings or real reminders.
+    func checkDiagnostics() throws {
+        let due = ISO8601DateFormatter().date(from: wed)!
+        let timedParts = DueUpdate.parse(wed, timeZone: hk)!.components
+        let dateOnly = DueUpdate.parse("2026-12-16", timeZone: hk)!.components
+        let aligned = EKAlarm(absoluteDate: due)
+        let early = EKAlarm(absoluteDate: due.addingTimeInterval(-60))
+        let late = EKAlarm(absoluteDate: due.addingTimeInterval(60))
+        let location = EKAlarm(relativeOffset: 0)
+        location.structuredLocation = EKStructuredLocation(title: "test")
+        location.proximity = .enter
+        let weekly = EKRecurrenceRule(recurrenceWith: .weekly, interval: 1,
+            daysOfTheWeek: mwf.reversed().map { EKRecurrenceDayOfWeek($0) }, daysOfTheMonth: nil,
+            monthsOfTheYear: nil, weeksOfTheYear: nil, daysOfTheYear: nil, setPositions: nil, end: nil)
+        let daily = EKRecurrenceRule(recurrenceWith: .daily, interval: 1, end: nil)
+        let halfYear = EKRecurrenceRule(recurrenceWith: .monthly, interval: 6, end: nil)
+        let year = EKRecurrenceRule(recurrenceWith: .yearly, interval: 1, end: nil)
+        let finite = EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, end: EKRecurrenceEnd(occurrenceCount: 3))
+        func explain(_ rules: [EKRecurrenceRule], _ parts: DateComponents?, _ alarms: [EKAlarm],
+                     longTitle: Bool = false) -> RepeatDiagnostics {
+            let schedule = RepeatSchedule(completed: false, rules: rules, components: parts, alarms: alarms)
+            return RepeatDiagnostics(recurring: !rules.isEmpty, rules: rules, components: parts, alarms: alarms,
+                                     schedule: schedule, titleTooLong: longTitle)
+        }
+        let week = explain([weekly], timedParts, [aligned])
+        let six = explain([halfYear], timedParts, [aligned])
+        let implicit = EKRecurrenceRule(recurrenceWith: .weekly, interval: 2, end: nil)
+        let localMonday = DueUpdate.parse("2026-12-20T17:00:00Z", timeZone: hk)!.components
+        guard week.frequency == "weekly", week.interval == 1, week.days == ["monday", "wednesday", "friday"],
+              week.reason == nil, six.frequency == "monthly", six.interval == 6, six.days.isEmpty, six.reason == nil,
+              explain([implicit], localMonday, []).days == ["monday"],
+              explain([year], timedParts, [aligned]).frequency == "yearly",
+              explain([daily], timedParts, [early]).reason == nil,
+              explain([], nil, []).reason == "NON_RECURRING",
+              explain([weekly, daily], timedParts, [aligned]).reason == "UNSUPPORTED_RULE",
+              explain([finite], timedParts, [aligned]).reason == "RECURRENCE_END",
+              explain([daily], nil, []).reason == "NO_DUE_DATE",
+              explain([weekly], dateOnly, []).reason == "NO_DUE_TIME",
+              explain([daily], timedParts, []).reason == "NO_ALARM",
+              explain([daily], timedParts, [early, aligned]).reason == "MULTIPLE_ALARMS",
+              explain([daily], timedParts, [location]).reason == "LOCATION_ALARM",
+              explain([daily], timedParts, [EKAlarm(relativeOffset: -60)]).reason == "RELATIVE_ALARM",
+              explain([weekly], timedParts, [early]).reason == "EARLY_ALARM",
+              explain([year], timedParts, [late]).reason == "LATE_ALARM",
+              explain([daily], timedParts, [aligned], longTitle: true).reason == "TITLE_TOO_LONG"
+        else { print("FAIL: repeat diagnostics"); exit(1) }
+        let optIn = #"{"rid":"test","paired":true,"selection":["two","one","three"],"diagnostic_indices_v1":[0,2]}"#
+        let reply = try JSONDecoder().decode(Reply.self, from: Data(optIn.utf8))
+        for invalid in ["[-1]", "[0,3]", "[]"] {
+            let json = optIn.replacingOccurrences(of: "[0,2]", with: invalid)
+            let rejected = try JSONDecoder().decode(Reply.self, from: Data(json.utf8))
+            guard rejected.diagnosticLists.isEmpty else { exit(1) }
+        }
+        var row = sampleCopy(repeatRule: true)
+        let original = try JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as! NSDictionary
+        row.repeat_diagnostics = week
+        var updated = try JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as! [String: Any]
+        let fields = updated.removeValue(forKey: "repeat_diagnostics") as? [String: Any]
+        guard repeatReply?.diagnosticLists.isEmpty == true, reply.diagnosticLists == ["two", "three"],
+              original.isEqual(to: updated), fields?["frequency"] as? String == "weekly",
+              fields?["days"] as? [String] == week.days, fields?["reason"] == nil
+        else { print("FAIL: diagnostic wire"); exit(1) }
+        print("PASS: repeat diagnostics, local weekdays, intervals, blockers and optional wire fields")
+    }
+    try checkDiagnostics()
     let cases: [(RepeatSchedule?, String)] = [
         (routeSample(wed, .daily, 2), fri), (routeSample(wed, .weekly), "2026-12-23T08:00:00Z"),
         (routeSample(wed, .weekly, 1, mwf), fri), (routeSample(fri, .weekly, 1, mwf), mon),

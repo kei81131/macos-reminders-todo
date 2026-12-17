@@ -76,6 +76,8 @@ class PilotTodo(TodoListEntity):
                 public = _active_attributes(row, uid)
                 if self.bridge.route_repeat_v1 and (token := route_token(row)):
                     public["repeat_route_token"] = token
+                if self.bridge.route_repeat_v1:
+                    public.update(self.bridge.repeat_diagnostics.get((self.slot, row["uid"]), {}))
                 attributes["all_todos"].append(public)
         self._attr_extra_state_attributes = attributes
         self._attr_todo_items = todos
