@@ -97,7 +97,8 @@ module("homeassistant.helpers", entity_registry=SimpleNamespace(),
 module("homeassistant.helpers.network", NoURLAvailableError=HAError, get_url=lambda *_a, **_kw: "")
 module("homeassistant.helpers.service", async_register_admin_service=lambda *a: None)
 module("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a: None, async_dispatcher_connect=lambda *a: None)
-module("homeassistant.helpers.event", async_track_time_interval=lambda *a: None)
+module("homeassistant.util", dt=module("homeassistant.util.dt", now=lambda: datetime.now(timezone.utc)))
+module("homeassistant.helpers.event", async_track_time_change=lambda *a, **kw: None, async_track_time_interval=lambda *a: None)
 
 from custom_components import mac_reminders_bridge as app
 from custom_components.mac_reminders_bridge.protocol import derive_key, seal, unseal, parse_due, editable_due, same_due
@@ -2000,6 +2001,27 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.sync(**self.caps, lists={FIRST: [self.after], SECOND: [self.copy]}, ack=ack)
         await task
         self.assertNotIn("repeat_frequency", self.public_rows()[0])
+
+    async def test_overdue_minute(self):
+        self.setup_ready()
+        self.entry.options[app.OPT_ATTRIBUTE_LISTS] = [FIRST]
+        rows = [dict(self.item, uid=str(i)*64, due=due, recurring=i==1, done=i==3)
+                for i, due in enumerate(["2026-12-18", "2026-12-18T15:59:00Z", "2026-12-17", "2026-12-15"])]
+        self.assertEqual((await self.sync(lists={FIRST: rows, SECOND: []}))[0], 200)
+        from unittest.mock import patch, Mock
+        from homeassistant.util import dt
+        now = datetime.fromisoformat("2026-12-18T23:58:00+08:00")
+        with patch.object(dt, "now", return_value=now) as clock:
+            entity = PilotTodo(self.bridge, FIRST, "Test")
+            entity.async_write_ha_state = Mock()
+            self.assertNotIn("overdue_todos", PilotTodo(self.bridge, SECOND, "Other")._attr_extra_state_attributes)
+            for offset, expected in enumerate([[2], [2, 1], [2, 1, 0]]):
+                clock.return_value = now + timedelta(minutes=offset)
+                entity._minute(clock.return_value)
+                attrs = entity._attr_extra_state_attributes
+                self.assertEqual(attrs["overdue_count"], len(expected))
+                self.assertEqual([item["due"] for item in attrs["overdue_todos"]], [rows[i]["due"] for i in expected])
+            self.assertEqual(entity.async_write_ha_state.call_count, 2)
 
     async def test_all_todos_allowlist_and_alarm_is_independent_from_due(self):
         self.setup_ready()

@@ -1,5 +1,8 @@
 """To-do entities with separately permitted completion and reminder edits."""
-from datetime import datetime, timezone
+from datetime import datetime, timezone, time, timedelta
+
+from homeassistant.helpers.event import async_track_time_change
+from homeassistant.util import dt as dt_util
 
 from homeassistant.components.todo import TodoItem, TodoItemStatus, TodoListEntity, TodoListEntityFeature
 from homeassistant.core import callback
@@ -33,9 +36,25 @@ def _active_attributes(row, uid):
     }
 
 
+def _overdue(items, now):
+    cutoff = now.timestamp()
+    def deadline(item):
+        due = parse_due(item["due"])
+        if due is None:
+            return float("inf")
+        if isinstance(due, datetime):
+            return due.timestamp()
+        if due == due.max:
+            return float("inf")
+        return datetime.combine(due + timedelta(days=1), time.min, now.tzinfo).timestamp()
+
+    ranked = [(deadline(item), item) for item in items]
+    return [item for stamp, item in sorted(ranked, key=lambda pair: pair[0]) if stamp <= cutoff]
+
+
 class PilotTodo(TodoListEntity):
     _attr_should_poll = False
-    _unrecorded_attributes = frozenset({"all_todos"})
+    _unrecorded_attributes = frozenset({"all_todos", "overdue_todos"})
 
     def __init__(self, bridge, slot, title):
         self.bridge, self.slot = bridge, slot
@@ -81,6 +100,9 @@ class PilotTodo(TodoListEntity):
                 if self.bridge.route_repeat_v1:
                     public.update(self.bridge.repeat_diagnostics.get((self.slot, row["uid"]), {}))
                 attributes["all_todos"].append(public)
+        if expose:
+            overdue = _overdue(attributes["all_todos"], dt_util.now())
+            attributes.update(overdue_todos=overdue, overdue_count=len(overdue))
         self._attr_extra_state_attributes = attributes
         self._attr_todo_items = todos
         if self._attr_available and self.slot in self.bridge.selection and self.bridge.show_native_history:
@@ -93,7 +115,18 @@ class PilotTodo(TodoListEntity):
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
         self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL, self._update))
+        self.async_on_remove(async_track_time_change(self.hass, self._minute, second=0))
         self._update()
+
+    @callback
+    def _minute(self, now):
+        attrs = self._attr_extra_state_attributes
+        if "all_todos" not in attrs:
+            return
+        overdue = _overdue(attrs["all_todos"], dt_util.now())
+        if overdue != attrs["overdue_todos"]:
+            self._attr_extra_state_attributes = dict(attrs, overdue_todos=overdue, overdue_count=len(overdue))
+            self.async_write_ha_state()
 
     @callback
     def _update(self):
