@@ -52,7 +52,7 @@ Mac 會先記低近期完成及現有未完成項目嘅識別碼，再分流。�
 
 ### Node-RED V4.3：分流後唯讀核對
 
-**HA 整合 v0.9.0-beta.5 + 原有 Mac beta.4 即可。** 毋須重裝 Mac、重新配對、改 sensor、TT1 或開啟目的地嘅 `all_todos`。只需升級執行分流嗰部 HA。V4.2 本身唔接收新事件；舊版 HA 配 V4.3 可用第一階段 Debug，但冇延遲核對。
+**建議用 HA 整合 v0.9.0 配同版 Mac Bridge；已有 Mac beta.4 可沿用。** 分流後核對由 HA v0.9.0-beta.5 起支援，毋須重新配對、改 sensor、TT1 或開啟目的地嘅 `all_todos`。V4.2 本身唔接收新事件；舊版 HA 配 V4.3 可用第一階段 Debug，但冇延遲核對。
 
 1. 揀冇重要提醒即將到期嘅時段。先備份 HA 及匯出現有 Repeat Flow。等已送出嘅指令完成，停用舊 Repeat 寫入分頁並 Deploy，保留 TT1。唔好為咗重試而重新部署；Deploy 可能會重設 Node-RED 記憶體內嘅防重複紀錄。
 2. 更新 HA 整合並重啟 HA Core。等完整同步後，檢查來源 `todo.icloud_repeat` 有 `mac_reminders_route_recheck: true`、`all_todos`，如要清理亦要有 `mac_reminders_route_cleanup: true`。
@@ -80,6 +80,8 @@ Mac 會先記低近期完成及現有未完成項目嘅識別碼，再分流。�
 去整合設定 → **To-do list attributes**，勾選已同步清單再提交。每張清單預設關閉；取消勾選可即時關閉，唔影響同步或寫入權限。取消同步後再揀返同一張清單，亦要重新開啟。如果由 v0.7.0 升級、只想用 `all_todos`，只需更新 HA 整合並重啟 HA Core；如要使用搬移兼改名，Mac Bridge 亦要支援，詳見發佈說明。
 
 開啟後，`todo.*` 實體嘅 `all_todos` 列出所有未完成事項，包括無日期同已過期項目。唔會混入已完成紀錄、備註或優先度。資料來自 HA 已收到嘅完整清單，唔會額外查詢 Mac。
+
+v0.9.0 同時提供 `overdue_todos`（按到期時間排列嘅過期事項）同 `overdue_count`（過期數量）。詳見[判斷規則同 Template 範例](overdue.md)。
 
 | 欄位 | 內容 |
 | --- | --- |
